@@ -86,9 +86,9 @@ pub use interp::{Nodes, degree_at_nodes};
 pub use prover::PartyProver;
 pub use quotient::{quotient_share, quotient_share_rows};
 pub use tables::{
-    CompactTable, EqSplit, MStarParts, RangeProduct, claimed_sum, ind_rows, mstar_table,
-    mstar_table_rows, pad_index, powers, put_pad_residues, range_product, row_indicator,
-    table_size, w_table,
+    CompactTable, EqSplit, MStarParts, RangeProduct, claimed_sum, claimed_sum_split, ind_rows,
+    mstar_table, mstar_table_rows, pad_index, powers, put_pad_residues, range_product,
+    row_indicator, table_size, w_table,
 };
 pub use transcript::{
     Claim, ClaimedPoly, FinalClaims, FinalValues, PcsWords, RoundMessage, RoundValues,
@@ -96,6 +96,6 @@ pub use transcript::{
 };
 pub use verifier::{
     Check, FINAL_H0, FINAL_H1, OpeningCheck, PublicInput, RowSource, VerifierReport, check_names,
-    mstar_eval_factorized, mstar_eval_factorized_rows, round_check_name, verify, verify_checks,
-    verify_claims,
+    mstar_eval_factorized, mstar_eval_factorized_rows, mstar_eval_factorized_rows_split,
+    mstar_eval_factorized_split, round_check_name, verify, verify_checks, verify_claims,
 };

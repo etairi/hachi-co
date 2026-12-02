@@ -126,16 +126,15 @@ pub fn verify_claims_with<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
     let j_star =
         verifier_iteration(ctx, ch, &proof.accept_sets).map_err(VerifyError::RingToLinear)?;
     // The checks of `linear_relation`; M itself is read by rows when the column weights of M*
-    // are formed (`MRows`, the rows of `build_m`, from public values), so that the verifier
-    // never holds M whole, as the provers do not.
+    // are formed (`MRows`, the rows of `build_m` by their nonzero parts, from public values), so
+    // that the verifier never holds M whole, nor a whole row, as the provers do not.
     check_relation(ctx, &pv, &proof.v, &c, u).map_err(VerifyError::RingToLinear)?;
     let rows = MRows::new(ctx, &pv.b_ring, &pv.a_ring, &c, j_star)
         .map_err(|e| VerifyError::RingToLinear(e.into()))?;
     let y_rel = build_y(ctx, &proof.v, u).map_err(|e| VerifyError::RingToLinear(e.into()))?;
     let e = e_matrix(ctx, &pv.v_point).map_err(VerifyError::PublicVectors)?;
     let y_ring = ctx.sub.embed(&y);
-    let row = |i: usize| rows.row(i);
-    let public = PublicInput::with_rows(ctx, RowSource(&row), &y_rel, &e, &y_ring);
+    let public = PublicInput::with_rows(ctx, RowSource(&rows), &y_rel, &e, &y_ring);
     let claims = hachi_co_sumcheck::verify_claims(ctx, pcs, &public, &proof.sumcheck, ch)
         .map_err(VerifyError::Sumcheck)?;
     Ok((y, claims))

@@ -42,6 +42,7 @@ use crate::params::IterParams;
 use crate::table::DigitTable;
 use crate::{Error, Result};
 use hachi_co_math::decompose::g_inv;
+use hachi_co_math::fqk::LazySum;
 use hachi_co_math::{Ext, Fqk, Poly, Ring};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -512,6 +513,42 @@ pub fn next_table_parts<const K: usize>(
     Ok(table)
 }
 
+/// The weights $e_r \alpha^t$ for the rows $r$ of a public matrix (with their weights $e_r$ of
+/// `eq`) and the powers $t < d$ of `alpha_pows`, row by row: [`weighted_column`] sums the entries of
+/// a column with them.
+fn row_weights<const K: usize>(
+    field: &Fqk<K>,
+    eq: &[Ext<K>],
+    alpha_pows: &[Ext<K>],
+) -> Vec<Ext<K>> {
+    eq.iter()
+        .flat_map(|e| alpha_pows.iter().map(move |a| field.mul(e, a)))
+        .collect()
+}
+
+/// $\sum_r e_r x_r(\alpha)$ for the entries $x_r$ of one column of a public matrix (one ring
+/// element per row, in row order), from the weights of [`row_weights`]. The field is a
+/// $\mathbb Z_q$-algebra, so $e_r \sum_t x_{r,t} \alpha^t = \sum_t x_{r,t} (e_r \alpha^t)$: all the
+/// terms go into one [`LazySum`] and are reduced once, which gives the same residues as summing
+/// `field.mul(e_r, eval_poly(x_r))` term by term.
+fn weighted_column<'a, const K: usize>(
+    field: &Fqk<K>,
+    weights: &[Ext<K>],
+    d: usize,
+    entries: impl Iterator<Item = &'a Poly>,
+) -> Ext<K> {
+    let mut sum = LazySum::new(field);
+    let mut rows = 0;
+    for (row, x) in weights.chunks_exact(d).zip(entries) {
+        for (c, w) in x.0.iter().zip(row) {
+            sum.add(*c, w);
+        }
+        rows += 1;
+    }
+    debug_assert_eq!(rows * d, weights.len(), "one weight row per matrix row");
+    sum.finish()
+}
+
 /// The public weights of the linear sumcheck: $m^\ast(u) = \sum_i \widetilde{eq}(\tau_1, i)
 /// M_\alpha(i, u)$ for every column $u$ ($2^{L-\alpha}$ values), and the claimed sum
 /// $\sum_i \widetilde{eq}(\tau_1, i) y_i(\alpha)$. `eq1` holds $\widetilde{eq}(\tau_1, i)$ for the
@@ -564,13 +601,13 @@ pub fn mstar<const K: usize>(
     // The matrices by blocks of columns (`Mat::for_each_block`): every entry adds to its own
     // column of m, so the order of the blocks does not change the sums; within a block the
     // columns run in parallel, each over the rows in order.
+    let d_weights = row_weights(field, &eq1[..n_d], &alpha_pows[..d]);
     public
         .d_mat
         .for_each_block(ctx, p.d_cols(), MSTAR_BLOCK_BYTES, |range, block| {
             m[range].par_iter_mut().enumerate().for_each(|(j, mc)| {
-                for (r, row) in block.iter().enumerate() {
-                    *mc = field.add(mc, &field.mul(&eq1[r], &ev(&row[j])));
-                }
+                let column = block.iter().map(|row| &row[j]);
+                *mc = field.add(mc, &weighted_column(field, &d_weights, d, column));
             });
             Ok(())
         })?;
@@ -595,6 +632,7 @@ pub fn mstar<const K: usize>(
         }
     }
     // t-hat.
+    let b_weights = row_weights(field, &eq1[n_d..n_d + n_b], &alpha_pows[..d]);
     public.b_mat.for_each_block(
         ctx,
         chunks * n_a * delta,
@@ -604,9 +642,8 @@ pub fn mstar<const K: usize>(
                 .par_iter_mut()
                 .enumerate()
                 .for_each(|(j, mc)| {
-                    for (r, row) in block.iter().enumerate() {
-                        *mc = field.add(mc, &field.mul(&eq1[n_d + r], &ev(&row[j])));
-                    }
+                    let column = block.iter().map(|row| &row[j]);
+                    *mc = field.add(mc, &weighted_column(field, &b_weights, d, column));
                 });
             Ok(())
         },
@@ -622,6 +659,11 @@ pub fn mstar<const K: usize>(
     }
     // z-hat, column x of A with the block that holds it.
     let a_alpha: Vec<Ext<K>> = public.a.iter().map(ev).collect();
+    let a_weights = row_weights(
+        field,
+        &eq1[rows.a_rows..rows.a_rows + n_a],
+        &alpha_pows[..d],
+    );
     public
         .a_mat
         .for_each_block(ctx, width, MSTAR_BLOCK_BYTES, |range, block| {
@@ -637,11 +679,9 @@ pub fn mstar<const K: usize>(
                     } else {
                         (x, 1)
                     };
-                    let mut base = field.scale(&field.mul(&eq1[rows.fold], &a_alpha[j]), g);
-                    for (i, row) in block.iter().enumerate() {
-                        base =
-                            field.add(&base, &field.mul(&eq1[rows.a_rows + i], &ev(&row[offset])));
-                    }
+                    let base = field.scale(&field.mul(&eq1[rows.fold], &a_alpha[j]), g);
+                    let column = block.iter().map(|row| &row[offset]);
+                    let base = field.add(&base, &weighted_column(field, &a_weights, d, column));
                     let neg = field.neg(&base);
                     for (o, pt) in out.iter_mut().zip(&pow[..tau]) {
                         *o = field.scale(&neg, *pt);
@@ -680,4 +720,75 @@ pub fn mstar<const K: usize>(
     }
     sum = field.add(&sum, &field.mul(&eq1[rows.claim], &ev(public.target)));
     Ok((m, sum))
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::*;
+    use hachi_co_math::zq::is_prime;
+
+    const K: usize = 4;
+
+    fn residues(q: u64, n: usize, seed: u64) -> Vec<u64> {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..n)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                match i % 13 {
+                    0 => 0,
+                    1 => q - 1,
+                    _ => state % q,
+                }
+            })
+            .collect()
+    }
+
+    fn exts(q: u64, n: usize, seed: u64) -> Vec<Ext<K>> {
+        residues(q, n * K, seed)
+            .as_chunks::<K>()
+            .0
+            .iter()
+            .map(|c| Ext(*c))
+            .collect()
+    }
+
+    #[test]
+    fn the_weighted_columns_are_the_termwise_sums() {
+        // M*'s column sums against the products of the row weights by the termwise evaluations
+        // (one `scale` and one `add` per coefficient), at a modulus of the presets' size and one
+        // near 2^62 that folds, for one to eight rows, with coefficients above q in places.
+        for start in [(1u64 << 54) + 5, (1u64 << 62) + 5] {
+            let mut q = start;
+            while !is_prime(q) {
+                q += 8;
+            }
+            let field = Fqk::<K>::new(q).unwrap();
+            for (rows, d, seed) in [(1usize, 256usize, 1u64), (3, 256, 2), (8, 64, 3), (2, 1, 4)] {
+                let eq = exts(q, rows, seed);
+                let alpha_pows = exts(q, d, seed + 10);
+                let entries: Vec<Poly> = (0..rows)
+                    .map(|r| {
+                        let mut c = residues(q, d, seed + 20 + r as u64);
+                        if d > 3 {
+                            c[3] = u64::MAX;
+                            c[d - 1] = q;
+                        }
+                        Poly(c)
+                    })
+                    .collect();
+                let weights = row_weights(&field, &eq, &alpha_pows);
+                let lazy = weighted_column(&field, &weights, d, entries.iter());
+                let termwise = eq.iter().zip(&entries).fold(field.zero(), |acc, (e, x)| {
+                    let ev =
+                        x.0.iter()
+                            .zip(&alpha_pows)
+                            .fold(field.zero(), |a, (c, p)| field.add(&a, &field.scale(p, *c)));
+                    field.add(&acc, &field.mul(e, &ev))
+                });
+                assert_eq!(lazy, termwise, "q = {q}, rows = {rows}, d = {d}");
+            }
+        }
+    }
 }

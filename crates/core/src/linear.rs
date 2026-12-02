@@ -4,9 +4,11 @@
 //! The provers and the verifier compute both from public data.
 
 use crate::data::{Matrix, check_len, check_polys};
-use crate::{Context, Result};
+use crate::{Context, PublicParams, Result};
 use hachi_co_math::Poly;
 use rayon::prelude::*;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The matrix $\mathbf M \in \mathcal R\_q^{n' \times (\mu - 1)}$ of `5_Building_Blocks.tex`:170-176
 /// (`fig:ring-to-linear-2` since the draft's commit `1096ea2`), dense and row-major, for the
@@ -77,6 +79,9 @@ pub struct MRows<'a, const K: usize> {
     j_star: usize,
     /// $b^e \bmod q$ for $e \lt \delta + \tau$.
     bp: Vec<u64>,
+    /// $b^{e + \theta} \bmod q$ at $e \tau + \theta$ ($e \lt \delta$, $\theta \lt \tau$), the
+    /// weights of $-\mathbf a^T \mathbf G\_{2^m} \mathbf J\_{\delta 2^m}$ in row $\mathrm{row}\_c$.
+    z_weights: Vec<u64>,
 }
 
 impl<'a, const K: usize> MRows<'a, K> {
@@ -114,6 +119,9 @@ impl<'a, const K: usize> MRows<'a, K> {
             .iter()
             .map(|ci| ring.from_i64(ci))
             .collect::<hachi_co_math::Result<Vec<Poly>>>()?;
+        let z_weights = (0..l.delta * l.tau)
+            .map(|k| bp[k / l.tau + k % l.tau])
+            .collect();
         Ok(Self {
             ctx,
             b_ring,
@@ -121,6 +129,7 @@ impl<'a, const K: usize> MRows<'a, K> {
             cq,
             j_star,
             bp,
+            z_weights,
         })
     }
 
@@ -224,11 +233,16 @@ impl<'a, const K: usize> MRows<'a, K> {
             }
             // -a^T G_{2^m} J_{delta 2^m} on z_hat: z_hat entry (j delta + e) tau + theta has
             // weight a_j b^e b^theta.
-            let weights: Vec<u64> = (0..l.delta * l.tau)
-                .map(|k| bp[k / l.tau + k % l.tau])
-                .collect();
             let width = l.delta * l.tau;
-            blocks(&mut row, l.z, width, self.a_ring, &|k| k, &weights, true)?;
+            blocks(
+                &mut row,
+                l.z,
+                width,
+                self.a_ring,
+                &|k| k,
+                &self.z_weights,
+                true,
+            )?;
         } else {
             // The n_A rows: 1_n^T (x) e_{j*}^T (x) G_{n_A} on t0_hat, c^T (x) G_{n_A} on t_hat,
             // -A J on z_hat.
@@ -261,6 +275,281 @@ impl<'a, const K: usize> MRows<'a, K> {
             )?;
         }
         Ok(row)
+    }
+
+    /// Row $i$ of $\mathbf M$ by its nonzero parts ([`RowTerms`]): the entries of [`MRows::row`],
+    /// without its $\mu - 1$ ring elements. A row of $\mathbf D$ or $\mathbf B$ is read in place
+    /// from the context's public matrices (the row holds them, [`Context::pp`]), the blocks
+    /// $\mathbf b^T \mathbf G$, $\mathbf c^T \otimes \mathbf G$, $-\mathbf a^T \mathbf G
+    /// \mathbf J$ and $-\mathbf A \mathbf J$ as their factors (a polynomial and the constants it
+    /// is multiplied by), and the constants $-1$ and $b^e$ one by one.
+    ///
+    /// # Errors
+    /// As [`MRows::row`].
+    pub fn row_terms(&self, i: usize) -> Result<RowTerms<'_>> {
+        let l = &self.ctx.layout;
+        let zq = self.ctx.ring.zq();
+        let bp = &self.bp;
+        if i >= l.n_prime {
+            return Err(crate::Error::Layout(format!(
+                "row {i} of M, which has {} rows",
+                l.n_prime
+            )));
+        }
+        let mut terms = RowTerms {
+            pp: None,
+            whole: None,
+            parts: Vec::new(),
+        };
+        if i < l.row_b {
+            // D (n_D rows) on (w_hat, w0_hat, t0_hat, rho_v) = z'[0..t).
+            terms.pp = Some(self.ctx.pp());
+            terms.parts.push(Part::Entries {
+                start: 0,
+                src: Src::D(i - l.row_d),
+            });
+        } else if i < l.row_bg {
+            // B (n_B rows) on (t_hat, rho_u) = z'[t..z).
+            terms.pp = Some(self.ctx.pp());
+            terms.parts.push(Part::Entries {
+                start: l.t,
+                src: Src::B(i - l.row_b),
+            });
+        } else if i == l.row_bg {
+            // b^T G_{2^r} | ... | -1.
+            terms.parts.push(Part::Blocks {
+                start: l.w,
+                width: l.delta,
+                offset: 0,
+                x: Src::Slice(self.b_ring),
+                values: &bp[..l.delta],
+                negate: false,
+            });
+            terms.parts.push(Part::Constant {
+                column: l.u,
+                value: zq.neg(1),
+            });
+        } else if i == l.row_c {
+            // c^T (x) G_1; 1_n^T (x) e_{j*}^T (x) G_1 on w0_hat; -a^T G_{2^m} J_{delta 2^m} on
+            // z_hat.
+            terms.parts.push(Part::Blocks {
+                start: l.w,
+                width: l.delta,
+                offset: 0,
+                x: Src::Slice(&self.cq),
+                values: &bp[..l.delta],
+                negate: false,
+            });
+            for p in 1..=l.n {
+                let first = l.w0_hat_range(p, self.j_star).start;
+                for (e, pe) in bp.iter().take(l.delta).enumerate() {
+                    terms.parts.push(Part::Constant {
+                        column: first + e,
+                        value: *pe,
+                    });
+                }
+            }
+            terms.parts.push(Part::Blocks {
+                start: l.z,
+                width: l.delta * l.tau,
+                offset: 0,
+                x: Src::Slice(self.a_ring),
+                values: &self.z_weights,
+                negate: true,
+            });
+        } else {
+            // The n_A rows: 1_n^T (x) e_{j*}^T (x) G_{n_A} on t0_hat, c^T (x) G_{n_A} on t_hat,
+            // -A J on z_hat.
+            let a = i - l.row_a;
+            for p in 1..=l.n {
+                let first = l.t0_hat_range(p, self.j_star).start;
+                for (e, pe) in bp.iter().take(l.delta).enumerate() {
+                    terms.parts.push(Part::Constant {
+                        column: first + a * l.delta + e,
+                        value: *pe,
+                    });
+                }
+            }
+            terms.parts.push(Part::Blocks {
+                start: l.t,
+                width: l.n_a * l.delta,
+                offset: a * l.delta,
+                x: Src::Slice(&self.cq),
+                values: &bp[..l.delta],
+                negate: false,
+            });
+            terms.pp = Some(self.ctx.pp());
+            terms.parts.push(Part::Blocks {
+                start: l.z,
+                width: l.tau,
+                offset: 0,
+                x: Src::A(a),
+                values: &bp[..l.tau],
+                negate: true,
+            });
+        }
+        Ok(terms)
+    }
+}
+
+/// A source of the rows of $\mathbf M$ by their nonzero parts, for readers that go row by row
+/// (the provers' quotient and the column weights of $M^\ast$): [`MRows`], or a function that
+/// forms each row whole (`Fn(usize) -> Result<Vec<Poly>>`, read as [`RowTerms::whole`]).
+pub trait MatrixRows: Sync {
+    /// Row $i$ of $\mathbf M$.
+    ///
+    /// # Errors
+    /// Those of the source.
+    fn row_terms(&self, i: usize) -> Result<RowTerms<'_>>;
+}
+
+impl<const K: usize> MatrixRows for MRows<'_, K> {
+    fn row_terms(&self, i: usize) -> Result<RowTerms<'_>> {
+        MRows::row_terms(self, i)
+    }
+}
+
+impl<F: Fn(usize) -> Result<Vec<Poly>> + Sync> MatrixRows for F {
+    fn row_terms(&self, i: usize) -> Result<RowTerms<'_>> {
+        Ok(RowTerms::whole(Cow::Owned(self(i)?)))
+    }
+}
+
+/// One part of a row of $\mathbf M$ ([`RowTerms::parts`]).
+#[derive(Clone, Copy, Debug)]
+pub enum RowPart<'t> {
+    /// The columns `start + k` hold `entries[k]`.
+    Entries {
+        /// The first column.
+        start: usize,
+        /// The entries, one per column.
+        entries: &'t [Poly],
+    },
+    /// For $j \lt$ `x.len()` and $k \lt$ `values.len()`, the column
+    /// `start + j * width + offset + k` holds `values[k]` times `x[j]` (residue by residue
+    /// modulo $q$), negated if `negate`; the other columns of each group of `width` are zero.
+    Blocks {
+        /// The first column of the first group.
+        start: usize,
+        /// The columns of a group.
+        width: usize,
+        /// The first column of the values inside a group.
+        offset: usize,
+        /// The polynomial of each group.
+        x: &'t [Poly],
+        /// The constants it is multiplied by, canonical.
+        values: &'t [u64],
+        /// Whether the products are negated.
+        negate: bool,
+    },
+    /// The column `column` holds the constant polynomial `value` (canonical).
+    Constant {
+        /// The column.
+        column: usize,
+        /// The constant.
+        value: u64,
+    },
+}
+
+/// Where the polynomials of a part are read: a slice, a row of a public matrix that the
+/// [`RowTerms`] holds, or the whole row it holds.
+#[derive(Clone, Copy, Debug)]
+enum Src<'a> {
+    Slice(&'a [Poly]),
+    D(usize),
+    B(usize),
+    A(usize),
+    Whole,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Part<'a> {
+    Entries {
+        start: usize,
+        src: Src<'a>,
+    },
+    Blocks {
+        start: usize,
+        width: usize,
+        offset: usize,
+        x: Src<'a>,
+        values: &'a [u64],
+        negate: bool,
+    },
+    Constant {
+        column: usize,
+        value: u64,
+    },
+}
+
+/// A row of $\mathbf M$ by its nonzero parts ([`MRows::row_terms`], [`RowTerms::whole`]): the
+/// parts are on disjoint columns, and every column outside them is zero. It holds the public
+/// matrices its parts read, which a lean prover releases only once no row holds them.
+#[derive(Debug)]
+pub struct RowTerms<'a> {
+    pp: Option<Arc<PublicParams>>,
+    whole: Option<Cow<'a, [Poly]>>,
+    parts: Vec<Part<'a>>,
+}
+
+impl<'a> RowTerms<'a> {
+    /// A row given whole, every column one entry: one part of [`RowPart::Entries`] from column 0.
+    pub fn whole(row: Cow<'a, [Poly]>) -> Self {
+        Self {
+            pp: None,
+            whole: Some(row),
+            parts: vec![Part::Entries {
+                start: 0,
+                src: Src::Whole,
+            }],
+        }
+    }
+
+    /// The row if it was given whole ([`RowTerms::whole`]).
+    pub fn as_whole(&self) -> Option<&[Poly]> {
+        self.whole.as_deref()
+    }
+
+    fn polys(&self, src: Src<'a>) -> &[Poly] {
+        let pp = || {
+            self.pp
+                .as_deref()
+                .expect("a part that reads a public matrix comes with it")
+        };
+        match src {
+            Src::Slice(x) => x,
+            Src::D(r) => &pp().d[r],
+            Src::B(r) => &pp().b[r],
+            Src::A(r) => &pp().a[r],
+            Src::Whole => self.whole.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    /// The parts, in the order of the columns they start at within each kind of row (the order
+    /// of [`MRows::row`]).
+    pub fn parts(&self) -> impl Iterator<Item = RowPart<'_>> + '_ {
+        self.parts.iter().map(|part| match *part {
+            Part::Entries { start, src } => RowPart::Entries {
+                start,
+                entries: self.polys(src),
+            },
+            Part::Blocks {
+                start,
+                width,
+                offset,
+                x,
+                values,
+                negate,
+            } => RowPart::Blocks {
+                start,
+                width,
+                offset,
+                x: self.polys(x),
+                values,
+                negate,
+            },
+            Part::Constant { column, value } => RowPart::Constant { column, value },
+        })
     }
 }
 
@@ -436,6 +725,100 @@ mod tests {
                 assert!(rows.row(l.n_prime).is_err());
             }
             assert!(MRows::new(&ctx, &b_ring, &a_ring, &c, l.rej_iterations).is_err());
+        }
+    }
+
+    /// The row `terms` of `cols` columns laid out whole: zeros, and each part's entries written
+    /// into its columns, every column at most once (the parts are disjoint), with the products of
+    /// a block formed by the ring's scalar products, as [`MRows::row`] forms them.
+    fn laid_out<const K: usize>(ctx: &Context<K>, terms: &RowTerms<'_>, cols: usize) -> Vec<Poly> {
+        let ring = &ctx.ring;
+        let mut row = vec![ring.zero(); cols];
+        let mut written = vec![false; cols];
+        let mut put = |column: usize, entry: Poly| {
+            assert!(!written[column], "column {column} is in two parts");
+            written[column] = true;
+            row[column] = entry;
+        };
+        for part in terms.parts() {
+            match part {
+                RowPart::Entries { start, entries } => {
+                    for (k, entry) in entries.iter().enumerate() {
+                        put(start + k, entry.clone());
+                    }
+                }
+                RowPart::Blocks {
+                    start,
+                    width,
+                    offset,
+                    x,
+                    values,
+                    negate,
+                } => {
+                    assert!(offset + values.len() <= width);
+                    for (j, xj) in x.iter().enumerate() {
+                        for (k, v) in values.iter().enumerate() {
+                            let product = if negate {
+                                ring.neg(&ring.scalar_mul(*v, xj).unwrap()).unwrap()
+                            } else {
+                                ring.scalar_mul(*v, xj).unwrap()
+                            };
+                            put(start + j * width + offset + k, product);
+                        }
+                    }
+                }
+                RowPart::Constant { column, value } => {
+                    let mut constant = ring.zero();
+                    constant.0[0] = value;
+                    put(column, constant);
+                }
+            }
+        }
+        row
+    }
+
+    #[test]
+    fn the_parts_of_each_row_are_the_row() {
+        // Toy contexts of one, two and four parties, the first and the last iteration: the parts
+        // of each row (`row_terms`) laid out whole are the row of `row`, on disjoint columns; a
+        // row past the last is an error, and a whole row is one part from column 0.
+        const K: usize = 4;
+        for (n, seed) in [(1u64, 44u64), (2, 45), (4, 46)] {
+            let (params, _) = derive(&toy_choices(n)).unwrap();
+            let ctx = Context::<K>::setup(params, &[seed as u8; 32]).unwrap();
+            let l = &ctx.layout;
+            let (q, d) = (ctx.q(), l.d);
+            let mut state = seed;
+            let mut ext = || Ext::<K>(core::array::from_fn(|_| next(&mut state) % q));
+            let b_ring: Vec<Poly> = (0..l.n_blocks).map(|_| ctx.sub.embed(&ext())).collect();
+            let a_ring: Vec<Poly> = (0..l.block_len).map(|_| ctx.sub.embed(&ext())).collect();
+            let c: Vec<Vec<i64>> = (0..l.n_blocks)
+                .map(|_| (0..d).map(|_| (next(&mut state) % 3) as i64 - 1).collect())
+                .collect();
+            for j_star in [0, l.rej_iterations - 1] {
+                let rows = MRows::new(&ctx, &b_ring, &a_ring, &c, j_star).unwrap();
+                for i in 0..l.n_prime {
+                    let terms = rows.row_terms(i).unwrap();
+                    assert!(terms.as_whole().is_none());
+                    assert_eq!(
+                        laid_out(&ctx, &terms, l.len_z),
+                        rows.row(i).unwrap(),
+                        "n = {n}, j* = {j_star}, row {i}"
+                    );
+                    // The same parts through the trait.
+                    let source: &dyn MatrixRows = &rows;
+                    assert_eq!(
+                        laid_out(&ctx, &source.row_terms(i).unwrap(), l.len_z),
+                        rows.row(i).unwrap()
+                    );
+                }
+                assert!(rows.row_terms(l.n_prime).is_err());
+            }
+            let whole = |i: usize| -> Result<Vec<Poly>> { Ok(vec![ctx.ring.zero(); i + 1]) };
+            let source: &dyn MatrixRows = &whole;
+            let terms = source.row_terms(2).unwrap();
+            assert_eq!(terms.as_whole().map(<[Poly]>::len), Some(3));
+            assert_eq!(laid_out(&ctx, &terms, 3), vec![ctx.ring.zero(); 3]);
         }
     }
 }

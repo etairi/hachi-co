@@ -201,9 +201,129 @@ impl FmaPlan {
     /// documentation), in place, for doubles of absolute value below $p$; the results have
     /// absolute value at most $0.51 p$.
     ///
+    /// Two stages per pass over `a` while two remain, with the reduction that follows every second
+    /// stage done at the end of the pass: each entry gets the operations of the stage-by-stage
+    /// transform (`forward_levelwise`, kept in the tests: a stage, the next stage, the reduction)
+    /// in the same order, so the results are the same doubles, in a third of the passes at
+    /// $d = 256$.
+    ///
     /// # Panics
     /// If `a` does not have $d$ doubles per lane.
     pub(crate) fn forward(&self, a: &mut [f64], lanes: usize) {
+        assert_eq!(a.len(), self.d * lanes);
+        let (p, p_inverse) = (self.p, self.p_inverse);
+        let (mut half, mut blocks, mut stage) = (self.d, 1, 0);
+        while 2 * blocks < self.d {
+            // Stage `stage` (blocks of 2 half entries, twiddles tw0) and stage `stage + 1` (blocks
+            // of half entries, twiddles tw1), on the quarters x0, x1 (low) and x2, x3 (high).
+            half /= 2;
+            let quarter = half / 2;
+            let tw0 = &self.forward_twiddles[blocks..2 * blocks];
+            let tw1 = &self.forward_twiddles[2 * blocks..4 * blocks];
+            for (i, block) in a.chunks_exact_mut(2 * half * lanes).enumerate() {
+                let (w0, r0) = tw0[i];
+                let ((w1, r1), (w2, r2)) = (tw1[2 * i], tw1[2 * i + 1]);
+                let (low, high) = block.split_at_mut(half * lanes);
+                let (l0, l1) = low.split_at_mut(quarter * lanes);
+                let (h0, h1) = high.split_at_mut(quarter * lanes);
+                for (((x0, x1), x2), x3) in l0.iter_mut().zip(l1).zip(h0).zip(h1) {
+                    let v = mul_constant(*x2, w0, r0, p);
+                    let (a0, a2) = (*x0 + v, *x0 - v);
+                    let v = mul_constant(*x3, w0, r0, p);
+                    let (a1, a3) = (*x1 + v, *x1 - v);
+                    let v = mul_constant(a1, w1, r1, p);
+                    let (b0, b1) = (a0 + v, a0 - v);
+                    let v = mul_constant(a3, w2, r2, p);
+                    let (b2, b3) = (a2 + v, a2 - v);
+                    *x0 = reduce(b0, p, p_inverse);
+                    *x1 = reduce(b1, p, p_inverse);
+                    *x2 = reduce(b2, p, p_inverse);
+                    *x3 = reduce(b3, p, p_inverse);
+                }
+            }
+            stage += 2;
+            blocks *= 4;
+            half = quarter;
+        }
+        if blocks < self.d {
+            // The last stage when their number is odd, then its reduction.
+            half /= 2;
+            let twiddles = &self.forward_twiddles[blocks..2 * blocks];
+            for (block, (w, ratio)) in a.chunks_exact_mut(2 * half * lanes).zip(twiddles) {
+                let (low, high) = block.split_at_mut(half * lanes);
+                for (x, y) in low.iter_mut().zip(high) {
+                    let (u, v) = (*x, mul_constant(*y, *w, *ratio, p));
+                    *x = reduce(u + v, p, p_inverse);
+                    *y = reduce(u - v, p, p_inverse);
+                }
+            }
+            stage += 1;
+        }
+        debug_assert_eq!(1usize << stage, self.d);
+    }
+
+    /// The inverse of [`FmaPlan::forward`] of one polynomial, in place, for $d$ integers of
+    /// absolute value at most $8p$; the results have absolute value at most $0.51 p$.
+    ///
+    /// Two stages per pass while two remain, as in [`FmaPlan::forward`]: the operations of
+    /// the stage-by-stage inverse (`inverse_levelwise`, kept in the tests) on every entry in the
+    /// same order, the same doubles.
+    ///
+    /// # Panics
+    /// If `a` does not have $d$ doubles.
+    pub(crate) fn inverse(&self, a: &mut [f64]) {
+        assert_eq!(a.len(), self.d);
+        let (p, p_inverse) = (self.p, self.p_inverse);
+        self.reduce(a);
+        let (mut half, mut blocks) = (1, self.d / 2);
+        while blocks >= 2 {
+            // Stage s (blocks of 2 half entries, twiddles tw0) and stage s + 1 (blocks of 4 half
+            // entries, twiddles tw1), on the quarters x0, x1, x2, x3 of each larger block.
+            let tw0 = &self.inverse_twiddles[blocks..2 * blocks];
+            let tw1 = &self.inverse_twiddles[blocks / 2..blocks];
+            for (c, block) in a.chunks_exact_mut(4 * half).enumerate() {
+                let ((w0, r0), (w1, r1)) = (tw0[2 * c], tw0[2 * c + 1]);
+                let (w2, r2) = tw1[c];
+                let (low, high) = block.split_at_mut(2 * half);
+                let (q0, q1) = low.split_at_mut(half);
+                let (q2, q3) = high.split_at_mut(half);
+                for (((x0, x1), x2), x3) in q0.iter_mut().zip(q1).zip(q2).zip(q3) {
+                    let (a0, a1) = (*x0 + *x1, mul_constant(*x0 - *x1, w0, r0, p));
+                    let (a2, a3) = (*x2 + *x3, mul_constant(*x2 - *x3, w1, r1, p));
+                    *x0 = reduce(a0 + a2, p, p_inverse);
+                    *x2 = reduce(mul_constant(a0 - a2, w2, r2, p), p, p_inverse);
+                    *x1 = reduce(a1 + a3, p, p_inverse);
+                    *x3 = reduce(mul_constant(a1 - a3, w2, r2, p), p, p_inverse);
+                }
+            }
+            half *= 4;
+            blocks /= 4;
+        }
+        if blocks == 1 {
+            // The last stage when their number is odd, without a reduction (as the stage-by-stage
+            // transform: the scaling below reduces).
+            let (w, ratio) = self.inverse_twiddles[1];
+            let (low, high) = a.split_at_mut(half);
+            for (x, y) in low.iter_mut().zip(high) {
+                let (u, v) = (*x, *y);
+                *x = u + v;
+                *y = mul_constant(u - v, w, ratio, p);
+            }
+        }
+        let (w, ratio) = self.scale;
+        for x in a.iter_mut() {
+            *x = reduce(mul_constant(*x, w, ratio, p), p, p_inverse);
+        }
+    }
+
+    /// The forward transform of the `lanes` polynomials of `a`, side by side (module
+    /// documentation), in place, for doubles of absolute value below $p$; the results have
+    /// absolute value at most $0.51 p$.
+    ///
+    /// # Panics
+    /// If `a` does not have $d$ doubles per lane.
+    #[cfg(test)]
+    pub(crate) fn forward_levelwise(&self, a: &mut [f64], lanes: usize) {
         assert_eq!(a.len(), self.d * lanes);
         let p = self.p;
         let (mut half, mut blocks, mut stage) = (self.d, 1, 0);
@@ -234,7 +354,8 @@ impl FmaPlan {
     ///
     /// # Panics
     /// If `a` does not have $d$ doubles.
-    pub(crate) fn inverse(&self, a: &mut [f64]) {
+    #[cfg(test)]
+    pub(crate) fn inverse_levelwise(&self, a: &mut [f64]) {
         assert_eq!(a.len(), self.d);
         let (p, p_inverse) = (self.p, self.p_inverse);
         self.reduce(a);
@@ -576,6 +697,76 @@ mod tests {
                         let j = (k as u32).reverse_bits() >> (32 - bits);
                         assert_eq!(*value, want[j as usize], "p {p} d {d}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Item 189: the transforms with two stages per pass give the same doubles, bit for bit, as
+    /// the transforms stage by stage, for every size (odd and even numbers of stages), every
+    /// number of lanes, the bounds' worst cases and random entries, positive and negative.
+    #[test]
+    fn the_merged_passes_are_the_stages() {
+        let mut rng = SplitMix(1789);
+        for (index, (p, _)) in FMA_PRIMES.into_iter().enumerate() {
+            let pf = p as f64;
+            for log_d in 1..=10 {
+                let d = 1usize << log_d;
+                let plan = FmaPlan::new(index, d).unwrap();
+                for lanes in [1, 2, 3, LANES] {
+                    for case in 0..6 {
+                        // Forward inputs below p in absolute value.
+                        let a: Vec<f64> = (0..d * lanes)
+                            .map(|j| match case {
+                                0 => pf - 1.0,
+                                1 => -(pf - 1.0),
+                                2 => {
+                                    if j % 2 == 0 {
+                                        pf - 1.0
+                                    } else {
+                                        -(pf - 1.0)
+                                    }
+                                }
+                                _ => (rng.next() % (2 * p - 1)) as f64 - (pf - 1.0),
+                            })
+                            .collect();
+                        let (mut merged, mut staged) = (a.clone(), a);
+                        plan.forward(&mut merged, lanes);
+                        plan.forward_levelwise(&mut staged, lanes);
+                        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        assert_eq!(
+                            bits(&merged),
+                            bits(&staged),
+                            "forward p {p} d {d} lanes {lanes} case {case}"
+                        );
+                    }
+                }
+                for case in 0..6 {
+                    // Inverse inputs of absolute value at most 8p.
+                    let top = 8.0 * pf;
+                    let a: Vec<f64> = (0..d)
+                        .map(|j| match case {
+                            0 => top,
+                            1 => -top,
+                            2 => {
+                                if j % 3 == 0 {
+                                    top
+                                } else {
+                                    -top
+                                }
+                            }
+                            _ => (rng.next() % (16 * p + 1)) as f64 - top,
+                        })
+                        .collect();
+                    let (mut merged, mut staged) = (a.clone(), a);
+                    plan.inverse(&mut merged);
+                    plan.inverse_levelwise(&mut staged);
+                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(&merged),
+                        bits(&staged),
+                        "inverse p {p} d {d} case {case}"
+                    );
                 }
             }
         }

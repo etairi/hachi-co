@@ -871,6 +871,18 @@ impl<const K: usize> BasePcs<K> for HachiBase<K> {
         [verdict.clone(), verdict.clone(), verdict]
     }
 
+    /// The openings of a proof share Hachi's public matrices: the $n$ openings of each chain read
+    /// the same ones, so the verifier keeps them while it checks the openings
+    /// (`hachi::Ctx::cache_matrices`) instead of expanding them once per opening.
+    fn begin_openings(&self) {
+        self.pcs.ctx().cache_matrices(true);
+    }
+
+    /// Frees the matrices kept since [`BasePcs::begin_openings`].
+    fn end_openings(&self) {
+        self.pcs.ctx().cache_matrices(false);
+    }
+
     /// A transcript hash of $q$, $K$ and every choice of Hachi, the seed of its matrices
     /// included, under [`HACHI_BASE_DIGEST_DOMAIN`].
     fn params_digest(&self) -> [u8; 32] {

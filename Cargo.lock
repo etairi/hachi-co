@@ -209,9 +209,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.1",
  "crypto-common 0.2.2",
- "zeroize",
 ]
 
 [[package]]
@@ -413,6 +411,7 @@ dependencies = [
 name = "hachi-co-sampling"
 version = "0.1.0"
 dependencies = [
+ "hachi-co-simd",
  "num-bigint",
  "num-traits",
  "rand",
@@ -420,6 +419,14 @@ dependencies = [
  "serde_json",
  "shake",
  "thiserror",
+]
+
+[[package]]
+name = "hachi-co-simd"
+version = "0.1.0"
+dependencies = [
+ "keccak",
+ "shake",
 ]
 
 [[package]]
@@ -445,8 +452,8 @@ dependencies = [
 name = "hachi-co-transcript"
 version = "0.1.0"
 dependencies = [
+ "hachi-co-simd",
  "serde_json",
- "shake",
 ]
 
 [[package]]
@@ -476,17 +483,18 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jali"
-version = "0.3.2"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c6ba9dafb2ebad221905cab5324dd8241e2c924228ee30bfd47df7dcb68fcb6"
+checksum = "e0ed9dcb2f44ea04086b4e848bce9ff8d999456cee23e15085ae858d42156898"
 dependencies = [
  "aes",
+ "cmov",
  "crypto-bigint",
  "crypto-primes",
  "ctr",
+ "keccak",
  "rand_core",
  "rayon",
- "shake",
  "thiserror",
  "zeroize",
 ]
@@ -715,9 +723,6 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
-dependencies = [
- "zeroize",
-]
 
 [[package]]
 name = "syn"

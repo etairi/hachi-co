@@ -2,8 +2,9 @@
 //! `sumcheck.quotient_shares`).
 
 use crate::error::{Error, Result, check_len};
-use crate::tables::ZRows;
-use hachi_co_core::{Context, LinearShare, Poly};
+use crate::tables::{ZRows, check_terms};
+use hachi_co_core::{Context, LinearShare, Poly, RowPart, RowTerms};
+use hachi_co_math::Zq;
 use rayon::prelude::*;
 use std::borrow::Cow;
 
@@ -72,7 +73,13 @@ pub fn quotient_share_rows<'m, const K: usize>(
     share: &LinearShare,
 ) -> Result<Vec<Poly>> {
     share.validate(&ctx.layout)?;
-    quotient_rows(ctx, rows, &share.z_prime[..], &share.y)
+    let mut rows = rows;
+    quotient_rows(
+        ctx,
+        |i| rows(i).map(RowTerms::whole),
+        &share.z_prime[..],
+        &share.y,
+    )
 }
 
 /// [`quotient_share_rows`] on a share of the shape [`LinearShare::validate`] checks, with
@@ -83,7 +90,7 @@ pub fn quotient_share_rows<'m, const K: usize>(
 /// As [`quotient_share_rows`], but for the share's shape, which the caller checks.
 pub(crate) fn quotient_rows<'m, const K: usize, Z: ZRows + ?Sized>(
     ctx: &Context<K>,
-    mut rows: impl FnMut(usize) -> Result<Cow<'m, [Poly]>>,
+    mut rows: impl FnMut(usize) -> Result<RowTerms<'m>>,
     z_share: &Z,
     y_share: &[Poly],
 ) -> Result<Vec<Poly>> {
@@ -94,39 +101,96 @@ pub(crate) fn quotient_rows<'m, const K: usize, Z: ZRows + ?Sized>(
     let inv2 = zq
         .inv(2)
         .ok_or_else(|| Error::Parameter("q must be odd".into()))?;
-    let nonzero: Vec<usize> = (0..l.len_z)
-        .filter(|j| z_share.held(*j) && !is_zero(z_share.row(*j), q))
+    // The held nonzero columns of <z'>_p, as a set and in order.
+    let used: Vec<bool> = (0..l.len_z)
+        .into_par_iter()
+        .map(|j| z_share.held(j) && !is_zero(z_share.row(j), q))
         .collect();
+    let nonzero: Vec<usize> = (0..l.len_z).filter(|j| used[*j]).collect();
     let mut out = Vec::with_capacity(l.n_prime);
     for (i, y) in y_share.iter().enumerate() {
-        let row = rows(i)?;
-        check_row(&row, l.len_z, d)?;
-        // The columns in order, filtered in parallel.
-        let columns: Vec<usize> = nonzero
-            .par_iter()
-            .copied()
-            .filter(|j| !is_zero(&row[*j], q))
-            .collect();
-        // P = M_i <z'>_p over Z_q[X], degree <= 2d - 2: the chunks' products in parallel, added
-        // in order (exact modulo q).
-        let parts = columns
-            .par_chunks(CHUNK)
-            .map(|chunk| {
-                let a: Vec<Poly> = chunk.iter().map(|j| pad(&row[*j], two_d)).collect();
-                let b: Vec<Poly> = chunk.iter().map(|j| pad(z_share.row(*j), two_d)).collect();
-                Ok(ctx.ring2.inner(&a, &b)?)
-            })
-            .collect::<Result<Vec<Poly>>>()?;
+        let terms = rows(i)?;
+        check_terms(&terms, l.len_z, d)?;
+        // P = M_i <z'>_p over Z_q[X], degree <= 2d - 2, part by part (exact modulo q).
         let mut full = vec![0u64; two_d];
-        for part in &parts {
-            for (acc, x) in full.iter_mut().zip(&part.0) {
-                *acc = zq.add(*acc, *x);
+        for part in terms.parts() {
+            match part {
+                RowPart::Entries { start, entries } => {
+                    // The used columns of the part in order, filtered in parallel; the chunks'
+                    // products in parallel, added in order.
+                    let lo = nonzero.partition_point(|j| *j < start);
+                    let hi = nonzero.partition_point(|j| *j < start + entries.len());
+                    let columns: Vec<usize> = nonzero[lo..hi]
+                        .par_iter()
+                        .copied()
+                        .filter(|j| !is_zero(&entries[*j - start], q))
+                        .collect();
+                    let parts = columns
+                        .par_chunks(CHUNK)
+                        .map(|chunk| {
+                            let a: Vec<Poly> = chunk
+                                .iter()
+                                .map(|j| pad(&entries[*j - start], two_d))
+                                .collect();
+                            let b: Vec<Poly> =
+                                chunk.iter().map(|j| pad(z_share.row(*j), two_d)).collect();
+                            Ok(ctx.ring2.inner(&a, &b)?)
+                        })
+                        .collect::<Result<Vec<Poly>>>()?;
+                    add_all(zq, &mut full, &parts);
+                }
+                RowPart::Blocks {
+                    start,
+                    width,
+                    offset,
+                    x,
+                    values,
+                    negate,
+                } => {
+                    // Group j holds +-v_k x_j at its columns, so its products sum to
+                    // x_j (sum_k +-v_k <z'_{column k}>_p): one product per group, of x_j by a
+                    // combination of the used columns (exact modulo q).
+                    let groups: Vec<(usize, Poly)> = (0..x.len())
+                        .into_par_iter()
+                        .filter_map(|j| {
+                            if is_zero(&x[j], q) {
+                                return None;
+                            }
+                            let first = start + j * width + offset;
+                            let mut sum = vec![0u64; d];
+                            let mut any = false;
+                            for (k, v) in values.iter().enumerate() {
+                                let column = first + k;
+                                let v = if negate { zq.neg(*v) } else { *v };
+                                if v != 0 && used[column] {
+                                    add_scaled(zq, &mut sum, v, z_share.row(column));
+                                    any = true;
+                                }
+                            }
+                            any.then_some((j, Poly(sum)))
+                        })
+                        .collect();
+                    let parts = groups
+                        .par_chunks(CHUNK)
+                        .map(|chunk| {
+                            let a: Vec<Poly> =
+                                chunk.iter().map(|(j, _)| pad(&x[*j], two_d)).collect();
+                            let b: Vec<Poly> =
+                                chunk.iter().map(|(_, sum)| pad(sum, two_d)).collect();
+                            Ok(ctx.ring2.inner(&a, &b)?)
+                        })
+                        .collect::<Result<Vec<Poly>>>()?;
+                    add_all(zq, &mut full, &parts);
+                }
+                RowPart::Constant { column, value } => {
+                    // A constant times <z'_column>_p, of degree below d.
+                    if value != 0 && used[column] {
+                        add_scaled(zq, &mut full[..d], value, z_share.row(column));
+                    }
+                }
             }
         }
-        // A row built for this call is dropped in parallel (its ring elements are many).
-        if let Cow::Owned(row) = row {
-            row.into_par_iter().for_each(drop);
-        }
+        drop(terms);
         for (acc, yj) in full.iter_mut().zip(&y.0) {
             *acc = zq.sub(*acc, *yj);
         }
@@ -139,6 +203,22 @@ pub(crate) fn quotient_rows<'m, const K: usize, Z: ZRows + ?Sized>(
         out.push(Poly(r));
     }
     Ok(out)
+}
+
+/// Adds the polynomials `parts` to `acc`, residue by residue modulo $q$.
+fn add_all(zq: &Zq, acc: &mut [u64], parts: &[Poly]) {
+    for part in parts {
+        for (a, x) in acc.iter_mut().zip(&part.0) {
+            *a = zq.add(*a, *x);
+        }
+    }
+}
+
+/// `acc += v p` residue by residue modulo $q$, for a canonical `v` and any residues of `p`.
+fn add_scaled(zq: &Zq, acc: &mut [u64], v: u64, p: &Poly) {
+    for (a, x) in acc.iter_mut().zip(&p.0) {
+        *a = zq.add(*a, zq.mul(v, zq.reduce(*x)));
+    }
 }
 
 /// Checks that `m` has `rows` rows of `cols` polynomials with `d` coefficients each.

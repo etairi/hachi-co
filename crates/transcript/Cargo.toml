@@ -8,7 +8,7 @@ description = "Framed, domain-separated Fiat-Shamir transcript for Hachi-Co"
 publish = false
 
 [dependencies]
-shake.workspace = true
+hachi-co-simd.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

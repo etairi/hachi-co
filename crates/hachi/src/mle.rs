@@ -5,6 +5,7 @@
 //! 2^{n-j}$, so the first variable goes with the most significant bit, as everywhere in Hachi-Co
 //! (`ref/README.md`, "Hypercube").
 
+use hachi_co_math::fqk::LazySum;
 use hachi_co_math::montgomery::{Arith, Montgomery};
 use hachi_co_math::{Ext, Fqk, Poly};
 use rayon::prelude::*;
@@ -109,10 +110,16 @@ pub fn powers<const K: usize>(field: &Fqk<K>, x: &Ext<K>, n: usize) -> Vec<Ext<K
 
 /// $p(\alpha) = \sum_\ell p_\ell \alpha^\ell$ for a ring element $p$ read in $\mathbb Z_q\[X\]$,
 /// given `powers` $= (\alpha^\ell)\_{\ell < d}$.
+///
+/// The products of a coefficient by a power are summed per coordinate in a [`LazySum`] and reduced
+/// once: the sum is exact in the integers, so its residue is that of the term-by-term sum of
+/// `field.scale` and `field.add` (canonical residues either way).
 pub fn eval_poly<const K: usize>(field: &Fqk<K>, p: &Poly, powers: &[Ext<K>]) -> Ext<K> {
-    p.0.iter().zip(powers).fold(field.zero(), |acc, (c, a)| {
-        field.add(&acc, &field.scale(a, *c))
-    })
+    let mut sum = LazySum::new(field);
+    for (c, a) in p.0.iter().zip(powers) {
+        sum.add(*c, a);
+    }
+    sum.finish()
 }
 
 /// The value at $r$ of the polynomial of degree below `evals.len()` that takes the value
@@ -277,5 +284,54 @@ mod tests {
             fold_c / fold_m,
             eq_c / eq_m
         );
+    }
+    /// `eval_poly` as it was before the lazy sums: one `scale` and one `add` per coefficient.
+    fn eval_poly_termwise(field: &Fqk<K>, p: &Poly, powers: &[Ext<K>]) -> Ext<K> {
+        p.0.iter().zip(powers).fold(field.zero(), |acc, (c, a)| {
+            field.add(&acc, &field.scale(a, *c))
+        })
+    }
+
+    #[test]
+    fn the_lazy_evaluation_is_the_termwise_one() {
+        // A small modulus, one of the presets' size, and one near 2^62, where the sums fold every
+        // 15 terms; coefficients that are canonical, at the boundaries, and above q (read modulo
+        // q, as `scale` reads them), and ring elements longer than a chunk.
+        let mut large = (1u64 << 62) + 5;
+        while !is_prime(large) {
+            large += 8;
+        }
+        let mut preset = (1u64 << 54) + 5;
+        while !is_prime(preset) {
+            preset += 8;
+        }
+        for q in [13u64, preset, large] {
+            let field = Fqk::<K>::new(q).unwrap();
+            let chunk = LazySum::new(&field).chunk();
+            assert!(
+                q != large || chunk < 64,
+                "the large modulus folds within a ring element"
+            );
+            for (d, seed) in [(1usize, 3u64), (64, 5), (256, 7), (300, 11)] {
+                let powers = exts(q, d, seed);
+                let coeffs: Vec<u64> = exts(q, d, seed + 100)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| match i % 7 {
+                        0 => u64::MAX - i as u64,
+                        1 => q,
+                        2 => q - 1,
+                        3 => 0,
+                        _ => e.0[0],
+                    })
+                    .collect();
+                let poly = Poly(coeffs);
+                assert_eq!(
+                    eval_poly(&field, &poly, &powers),
+                    eval_poly_termwise(&field, &poly, &powers),
+                    "q = {q}, d = {d}"
+                );
+            }
+        }
     }
 }

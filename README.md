@@ -190,6 +190,7 @@ are estimates, not proofs.
 | `crates/math` | Arithmetic modulo q, in R_q and in F_{q^k} |
 | `crates/sampling` | Samplers, including discrete Gaussians |
 | `crates/transcript` | The Fiat–Shamir transcript |
+| `crates/simd` | The only unsafe code: Keccak kernels chosen at run time, each equal to the portable code |
 | `ref/` | A SageMath reference implementation, used as a test oracle |
 | `scripts/` | Benchmark, cluster and table scripts |
 | `benchmarks/` | Results of earlier runs |

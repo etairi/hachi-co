@@ -16,7 +16,9 @@ use hachi_co_sampling::{ShakePrg, uniform};
 use rand::Rng;
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The columns of a matrix that one task of [`Ctx::matrix_columns`] expands. Every entry is read
 /// from its own stream, so the tasks give the entries of a sequential expansion.
@@ -40,6 +42,31 @@ pub struct Ctx<const K: usize> {
     pub sub: Subfield<K>,
     /// $\delta$, the digits of $\mathbf G^{-1}$.
     pub delta: usize,
+    /// The public matrices that the verifier keeps while [`Ctx::cache_matrices`] is on, shared by
+    /// the clones of this context.
+    cache: MatrixCache,
+}
+
+/// A matrix of [`Ctx::matrix`], by its kind, iteration, rows and columns.
+type MatrixKey = (Vec<u8>, usize, usize, usize);
+
+/// The expanded matrices of a [`MatrixCache`], by their keys.
+type MatrixMap = HashMap<MatrixKey, Arc<Vec<Vec<Poly>>>>;
+
+/// The public matrices that a verifier expands once and reads for every opening that uses them
+/// ([`Ctx::matrix_shared`]): off (`None`) unless [`Ctx::cache_matrices`] turned it on, so that a
+/// prover, which drops its matrices as soon as it can, never holds them.
+#[derive(Clone, Default)]
+struct MatrixCache(Arc<Mutex<Option<MatrixMap>>>);
+
+impl core::fmt::Debug for MatrixCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            None => f.write_str("MatrixCache(off)"),
+            Some(map) => write!(f, "MatrixCache({} matrices)", map.len()),
+        }
+    }
 }
 
 impl<const K: usize> Ctx<K> {
@@ -60,7 +87,59 @@ impl<const K: usize> Ctx<K> {
             ring2,
             sub,
             delta,
+            cache: MatrixCache::default(),
         })
+    }
+
+    /// Turns on (`true`) or off (`false`) the verifier's cache of public matrices
+    /// ([`Ctx::matrix_shared`]) for this context and its clones. Turning it off frees the matrices
+    /// it holds. A verifier turns it on before it checks the openings that share the parameters
+    /// (the $n$ openings of each chain of Hachi-Co's base PCS read the same matrices), and off
+    /// after.
+    pub fn cache_matrices(&self, on: bool) {
+        let mut guard = self.cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match (on, guard.is_some()) {
+            (true, false) => *guard = Some(HashMap::new()),
+            (false, true) => *guard = None,
+            _ => {}
+        }
+    }
+
+    /// [`Ctx::matrix`], expanded once while [`Ctx::cache_matrices`] is on and then read from the
+    /// cache: the same entries, since a matrix is a function of its kind, iteration and shape.
+    ///
+    /// # Errors
+    /// As [`Ctx::matrix`].
+    pub fn matrix_shared(
+        &self,
+        kind: &[u8],
+        iteration: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Arc<Vec<Vec<Poly>>>> {
+        let key = (kind.to_vec(), iteration, rows, cols);
+        {
+            let guard = self.cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                None => {
+                    drop(guard);
+                    return Ok(Arc::new(self.matrix(kind, iteration, rows, cols)?));
+                }
+                Some(map) => {
+                    if let Some(m) = map.get(&key) {
+                        return Ok(Arc::clone(m));
+                    }
+                }
+            }
+        }
+        // Expanded without the lock (the expansion runs in parallel), then kept unless the cache
+        // was turned off meanwhile.
+        let m = Arc::new(self.matrix(kind, iteration, rows, cols)?);
+        let mut guard = self.cache.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(map) = guard.as_mut() {
+            map.entry(key).or_insert_with(|| Arc::clone(&m));
+        }
+        Ok(m)
     }
 
     /// $\mathbb F_{q^K}$.
@@ -1312,5 +1391,34 @@ mod tests {
             };
             assert!(commit_table(&ctx, 1, masked, &table).is_err());
         }
+    }
+
+    #[test]
+    fn the_shared_matrices_are_the_matrices() {
+        // Off: a fresh expansion each call. On: the same entries, one copy for repeated calls,
+        // shared with the clones of the context. Off again: nothing kept.
+        let ctx = Ctx::<K>::new(Q, HachiChoices::toy(16)).unwrap();
+        let whole = ctx.matrix(b"D", 2, 2, 9).unwrap();
+        let off = ctx.matrix_shared(b"D", 2, 2, 9).unwrap();
+        assert_eq!(*off, whole);
+        assert!(!Arc::ptr_eq(
+            &off,
+            &ctx.matrix_shared(b"D", 2, 2, 9).unwrap()
+        ));
+        ctx.cache_matrices(true);
+        let first = ctx.matrix_shared(b"D", 2, 2, 9).unwrap();
+        assert_eq!(*first, whole);
+        let clone = ctx.clone();
+        assert!(Arc::ptr_eq(
+            &first,
+            &clone.matrix_shared(b"D", 2, 2, 9).unwrap()
+        ));
+        let other = ctx.matrix_shared(b"D", 3, 2, 9).unwrap();
+        assert_eq!(*other, ctx.matrix(b"D", 3, 2, 9).unwrap());
+        assert_ne!(*other, whole);
+        assert_eq!(format!("{:?}", ctx.cache), "MatrixCache(2 matrices)");
+        ctx.cache_matrices(false);
+        assert_eq!(format!("{:?}", clone.cache), "MatrixCache(off)");
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 }

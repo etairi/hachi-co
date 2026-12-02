@@ -18,7 +18,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use hachi_co_core::base_pcs::{LiftedCoeffs, PartedCoeffs, mobius, mobius_ext};
 use hachi_co_core::wire::{flatten_exts, join_words, split_words, unflatten_exts};
 use hachi_co_core::{
-    BasePcs, BlinderKind, Challenger, Context, LinearShare, PartyRandomness, Poly, SparseShare,
+    BasePcs, BlinderKind, Challenger, Context, LinearShare, PartyRandomness, Poly, RowTerms,
+    SparseShare,
 };
 use hachi_co_math::Ext;
 use hachi_co_mpc::{Comm, PartyId};
@@ -213,7 +214,7 @@ pub fn prove<const K: usize, P: BasePcs<K>, C: Comm, R: PartyRandomness<K>, H: C
         comm,
         rng,
         ch,
-        |i| Ok(Cow::Borrowed(&m[i][..])),
+        |i| Ok(RowTerms::whole(Cow::Borrowed(&m[i][..]))),
         e_matrix,
         Share::Borrowed(share),
         false,
@@ -222,27 +223,28 @@ pub fn prove<const K: usize, P: BasePcs<K>, C: Comm, R: PartyRandomness<K>, H: C
 
 /// [`prove`] with the rows of $\mathbf M$ built by `row` at each of its two reads, the quotient of
 /// step 1 and the column weights of $M^\ast$ in step 5, instead of given: the driver then holds one
-/// row at a time and no copy of $\mathbf M$ ([`hachi_co_core::MRows`]). `row(i)` must return row
-/// $i$ of the same matrix both times, as $\mathbf M$ is a function of public data; the messages are
-/// those of [`prove`].
+/// row at a time, by its nonzero parts ([`hachi_co_core::MRows::row_terms`]), and no copy of
+/// $\mathbf M$. `row(i)` must return row $i$ of the same matrix both times, as $\mathbf M$ is a
+/// function of public data; the messages are those of [`prove`].
 ///
 /// # Errors
 /// As [`prove`], and those of `row`.
 #[allow(clippy::too_many_arguments)] // the inputs of the driver and the base PCS
 pub fn prove_rebuilding<
+    'm,
     const K: usize,
     P: BasePcs<K>,
     C: Comm,
     R: PartyRandomness<K>,
     H: Challenger<K>,
-    B: FnMut(usize) -> Result<Vec<Poly>>,
+    B: FnMut(usize) -> Result<RowTerms<'m>>,
 >(
     ctx: &Context<K>,
     pcs: &P,
     comm: &mut C,
     rng: &mut R,
     ch: &mut H,
-    mut row: B,
+    row: B,
     e_matrix: &[Vec<u64>],
     share: &LinearShare,
 ) -> Result<(SumcheckTranscript<K>, SumcheckPrivate<K>)> {
@@ -252,7 +254,7 @@ pub fn prove_rebuilding<
         comm,
         rng,
         ch,
-        |i| row(i).map(Cow::Owned),
+        row,
         e_matrix,
         Share::Borrowed(share),
         false,
@@ -271,19 +273,20 @@ pub fn prove_rebuilding<
 /// As [`prove_rebuilding`].
 #[allow(clippy::too_many_arguments)] // the inputs of the driver and the base PCS
 pub fn prove_rebuilding_lean<
+    'm,
     const K: usize,
     P: BasePcs<K>,
     C: Comm,
     R: PartyRandomness<K>,
     H: Challenger<K>,
-    B: FnMut(usize) -> Result<Vec<Poly>>,
+    B: FnMut(usize) -> Result<RowTerms<'m>>,
 >(
     ctx: &Context<K>,
     pcs: &P,
     comm: &mut C,
     rng: &mut R,
     ch: &mut H,
-    mut row: B,
+    row: B,
     e_matrix: &[Vec<u64>],
     share: SparseShare,
 ) -> Result<(SumcheckTranscript<K>, SumcheckPrivate<K>)> {
@@ -293,7 +296,7 @@ pub fn prove_rebuilding_lean<
         comm,
         rng,
         ch,
-        |i| row(i).map(Cow::Owned),
+        row,
         e_matrix,
         Share::Sparse(share),
         true,
@@ -363,7 +366,7 @@ fn prove_with<
     C: Comm,
     R: PartyRandomness<K>,
     H: Challenger<K>,
-    G: FnMut(usize) -> Result<Cow<'m, [Poly]>>,
+    G: FnMut(usize) -> Result<RowTerms<'m>>,
 >(
     ctx: &Context<K>,
     pcs: &P,
@@ -542,7 +545,7 @@ fn prove_with<
     // M* by its parts: round 1 forms its entries where it reads them, and the first bind forms
     // the table bound to a_1, so that the table of 2^l'' entries is never held.
     let eq1 = EqSplit::new(field, &coins.tau1)?;
-    let mstar = MStarParts::from_rows(ctx, &mut rows, e_matrix, eq1, &coins.alpha)?;
+    let mstar = MStarParts::from_row_terms(ctx, &mut rows, e_matrix, eq1, &coins.alpha)?;
     drop(rows);
     if lean {
         // The last row of M is read: a lean run releases the public matrices.

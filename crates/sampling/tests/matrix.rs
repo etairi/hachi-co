@@ -1,7 +1,7 @@
 //! Seeded matrices: each entry comes from its own stream (row-major index), the values are
 //! residues, and the seed and domain separate matrices. Byte-exact values are in `tests/kat.rs`.
 
-use hachi_co_sampling::matrix::{expand, expand_entry};
+use hachi_co_sampling::matrix::{expand, expand_columns, expand_entries, expand_entry};
 use hachi_co_sampling::uniform::uniform_mod_q;
 use hachi_co_sampling::{Error, ShakePrg};
 
@@ -64,4 +64,72 @@ fn large_moduli_stay_in_range() {
         let m = expand(&SEED, b"wide", 2, 2, 64, q).unwrap();
         assert!(m.iter().flatten().flatten().all(|x| *x < q), "q = {q}");
     }
+}
+
+#[test]
+fn entries_in_lockstep_are_the_entries() {
+    // `expand_entries` (eight streams squeezed at once, each sampled on its own) against
+    // `expand_entry` one by one: groups of eight and partial groups, residues across the blocks
+    // (21 words per block), moduli that reject about half the words (2^40 + 1) or almost none
+    // (2^61 - 1, 2^64 - 1), q = 2 (one bit), q = 1 (nothing read), indices near 2^64.
+    let moduli = [2u64, 3, Q, (1 << 40) + 1, (1 << 61) - 1, u64::MAX, 1];
+    for q in moduli {
+        for d in [0usize, 1, 5, 21, 22, 64] {
+            for (first, count) in [
+                (0u64, 0usize),
+                (0, 1),
+                (7, 8),
+                (100, 9),
+                (3, 19),
+                (u64::MAX - 10, 11),
+            ] {
+                let got = expand_entries(&SEED, b"lanes", first, count, d, q).unwrap();
+                assert_eq!(got.len(), count);
+                for (k, entry) in got.iter().enumerate() {
+                    let index = first + k as u64;
+                    assert_eq!(
+                        entry,
+                        &expand_entry(&SEED, b"lanes", index, d, q).unwrap(),
+                        "q = {q}, d = {d}, entry {index}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        expand_entries(&SEED, b"lanes", 0, 3, 4, 0),
+        Err(Error::EmptyRange)
+    );
+    // Columns of a matrix read through the same streams.
+    let whole = expand(&SEED, b"A", 3, 13, 16, Q).unwrap();
+    let part = expand_columns(&SEED, b"A", 3, 13, 4..11, 16, Q).unwrap();
+    for (row, cols) in whole.iter().zip(&part) {
+        assert_eq!(&row[4..11], &cols[..]);
+    }
+}
+
+/// The time of a 4 x 1024 matrix at d = 256 and a 54-bit modulus, one thread, best of 5, with the
+/// kernels of this process (`HACHI_CO_SCALAR` set: the portable code). Run with
+/// `cargo test --release -p hachi-co-sampling --test matrix timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing"]
+fn timing() {
+    let q = 15_000_000_000_000_007u64 >> 4; // about 2^53.7
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let m = expand(&SEED, b"timing", 4, 1024, 256, q).unwrap();
+        best = best.min(start.elapsed().as_secs_f64());
+        assert_eq!(m.len(), 4);
+    }
+    println!(
+        "4 x 1024 entries, d = 256: {:.1} ms ({:.2} us per entry), HACHI_CO_SCALAR {}",
+        best * 1e3,
+        best * 1e6 / 4096.0,
+        if std::env::var_os("HACHI_CO_SCALAR").is_some() {
+            "set"
+        } else {
+            "unset"
+        }
+    );
 }

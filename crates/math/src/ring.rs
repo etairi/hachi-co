@@ -398,6 +398,21 @@ impl Ring {
         Ok(rows.into_iter().map(Poly).collect())
     }
 
+    /// [`Ring::mat_vec_short`] for a matrix given by its rows as any slices of polynomials (for
+    /// example some columns of a matrix): the same exact products.
+    ///
+    /// # Errors
+    /// As [`Ring::mat_vec_short`].
+    pub fn mat_vec_short_rows<R: AsRef<[Poly]> + Sync>(
+        &self,
+        m: &[R],
+        v: &[Poly],
+        norm: u64,
+    ) -> Result<Vec<Poly>> {
+        let rows = self.plan.mat_vec_short(m, v, norm)?;
+        Ok(rows.into_iter().map(Poly).collect())
+    }
+
     /// [`Ring::mat_vec`] of a matrix from [`Ring::prepare`], which saves its transforms when
     /// it multiplies many vectors.
     ///

@@ -14,7 +14,8 @@ use crate::eq::eq_table;
 use crate::error::{Error, Result, check_len, pow2};
 use crate::quotient::{check_matrix, check_row};
 use core::ops::Range;
-use hachi_co_core::{Context, Layout, Poly, SparseRows};
+use hachi_co_core::{Context, Layout, MatrixRows, Poly, RowPart, RowTerms, SparseRows};
+use hachi_co_math::fqk::LazySum;
 use hachi_co_math::{Ext, Fqk, Zq};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -754,6 +755,60 @@ impl<const K: usize> EqSplit<K> {
             None => field.mul(hi, lo),
         }
     }
+
+    /// The canonical values `v` in the working representation of the split (Montgomery's form
+    /// where the modulus admits it, as `hi`), the form [`EqSplit::dot_window`] takes.
+    pub(crate) fn enter_all(&self, v: &[Ext<K>]) -> Vec<Ext<K>> {
+        match &self.mont {
+            Some(m) => v.par_iter().map(|x| m.enter(x)).collect(),
+            None => v.to_vec(),
+        }
+    }
+
+    /// $\sum\_{k \lt \lvert x \rvert} x\_k \, \mathrm{eq}\[\mathit{start} + k\]$, canonical, for `x`
+    /// in the working representation ([`EqSplit::enter_all`]) and a window inside the table: the
+    /// products of each run of entries with the same `hi` are summed against `lo` and reduced once
+    /// per [`Arith::wide_capacity`] products, and the run's sum is multiplied by its `hi` once.
+    /// Exact, so the field element of the termwise sum, without the table.
+    pub(crate) fn dot_window(&self, field: &Fqk<K>, start: usize, x: &[Ext<K>]) -> Ext<K> {
+        match &self.mont {
+            Some(m) => self.dot_window_with(m, field, start, x),
+            None => self.dot_window_with(field, field, start, x),
+        }
+    }
+
+    fn dot_window_with<A: Arith<K>>(
+        &self,
+        a: &A,
+        field: &Fqk<K>,
+        start: usize,
+        x: &[Ext<K>],
+    ) -> Ext<K> {
+        let mask = (1usize << self.s) - 1;
+        let cap = a.wide_capacity().max(1);
+        let mut total = field.zero();
+        let mut k = 0;
+        while k < x.len() {
+            let i = start + k;
+            let t0 = i & mask;
+            let run = (mask + 1 - t0).min(x.len() - k);
+            let mut inner = field.zero();
+            for (xs, ls) in x[k..k + run]
+                .chunks(cap)
+                .zip(self.lo[t0..t0 + run].chunks(cap))
+            {
+                let mut wide = [0u128; K];
+                for (p, q) in xs.iter().zip(ls) {
+                    a.mul_wide(&mut wide, p, q);
+                }
+                inner = field.add(&inner, &a.reduce_wide(&wide));
+            }
+            // phi(hi) times the canonical sum: the canonical product.
+            total = field.add(&total, &a.mul(&self.hi[i >> self.s], &inner));
+            k += run;
+        }
+        total
+    }
 }
 
 /// The weights $c\_u = \sum\_{i' \lt n'} \widetilde{eq}(\tau\_1, \mathsf{bit}(i'))\, M\_{i',u}(\alpha)$
@@ -781,7 +836,7 @@ pub(crate) fn column_weights<const K: usize>(
 /// [`Error::Shape`] for a row of the wrong shape, and the errors of `rows`.
 pub(crate) fn column_weights_rows<const K: usize>(
     field: &Fqk<K>,
-    rows: &(dyn Fn(usize) -> hachi_co_core::Result<Vec<Poly>> + Sync),
+    rows: &dyn MatrixRows,
     n_rows: usize,
     cols: usize,
     d: usize,
@@ -790,13 +845,130 @@ pub(crate) fn column_weights_rows<const K: usize>(
 ) -> Result<Vec<Ext<K>>> {
     let mut c = vec![field.zero(); cols];
     for (i, e) in eq1.iter().enumerate().take(n_rows) {
-        let row = rows(i)?;
-        check_row(&row, cols, d)?;
-        add_row_weights(field, &mut c, &row, e, apow);
-        // The row's many ring elements are dropped in parallel.
-        row.into_par_iter().for_each(drop);
+        let terms = rows.row_terms(i)?;
+        check_terms(&terms, cols, d)?;
+        add_row_terms_weights(field, &mut c, &terms, e, apow);
     }
     Ok(c)
+}
+
+/// Checks that the parts of a row of $\mathbf M$ lie inside `cols` columns, with `d` coefficients
+/// per polynomial, and that a row given whole has `cols` entries.
+pub(crate) fn check_terms(terms: &RowTerms<'_>, cols: usize, d: usize) -> Result<()> {
+    if let Some(row) = terms.as_whole() {
+        return check_row(row, cols, d);
+    }
+    let inside = |end: usize| {
+        if end > cols {
+            Err(Error::Shape {
+                what: "M (a part of a row past its columns)",
+                expected: cols,
+                actual: end,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let coefficients = |polys: &[Poly]| {
+        polys
+            .iter()
+            .try_for_each(|p| check_len("M (coefficients)", d, p.0.len()))
+    };
+    for part in terms.parts() {
+        match part {
+            RowPart::Entries { start, entries } => {
+                inside(start + entries.len())?;
+                coefficients(entries)?;
+            }
+            RowPart::Blocks {
+                start,
+                width,
+                offset,
+                x,
+                values,
+                ..
+            } => {
+                if offset + values.len() > width {
+                    return Err(Error::Shape {
+                        what: "M (the values of a block past its width)",
+                        expected: width,
+                        actual: offset + values.len(),
+                    });
+                }
+                inside(start + x.len() * width)?;
+                coefficients(x)?;
+            }
+            RowPart::Constant { column, .. } => inside(column + 1)?,
+        }
+    }
+    Ok(())
+}
+
+/// Adds row $i'$ of $\mathbf M$ by its parts ([`RowTerms`]), of weight $e$, to the column weights:
+/// the sums of [`add_row_weights`] on the row's entries. An entry of a part of
+/// [`RowPart::Blocks`] is $\pm v\_k x\_j$, so its weight $\sum\_l (\pm v\_k x\_{j,l}) \beta\_l$ is
+/// $\pm v\_k \sum\_l x\_{j,l} \beta\_l$, exactly: $x\_j$ is summed once per group and scaled by
+/// each $\pm v\_k$; a constant $v$ has the weight $v e$. The parts are on disjoint columns, so each
+/// column gets the sum of its one entry, as from the whole row.
+pub(crate) fn add_row_terms_weights<const K: usize>(
+    field: &Fqk<K>,
+    c: &mut [Ext<K>],
+    terms: &RowTerms<'_>,
+    e: &Ext<K>,
+    apow: &[Ext<K>],
+) {
+    let beta: Vec<Ext<K>> = apow.iter().map(|p| field.mul(e, p)).collect();
+    let zq = field.zq();
+    for part in terms.parts() {
+        match part {
+            RowPart::Entries { start, entries } => {
+                add_entries_weights(field, &mut c[start..start + entries.len()], entries, &beta);
+            }
+            RowPart::Blocks {
+                start,
+                width,
+                offset,
+                x,
+                values,
+                negate,
+            } => {
+                c[start..start + x.len() * width]
+                    .par_chunks_mut(width)
+                    .zip(x.par_iter())
+                    .for_each(|(group, xj)| {
+                        let Some(weight) = poly_weight(field, xj, &beta) else {
+                            return;
+                        };
+                        for (cu, v) in group[offset..offset + values.len()].iter_mut().zip(values) {
+                            let v = if negate { zq.neg(*v) } else { *v };
+                            if v != 0 {
+                                *cu = field.add(cu, &field.scale(&weight, v));
+                            }
+                        }
+                    });
+            }
+            RowPart::Constant { column, value } => {
+                if value != 0 {
+                    c[column] = field.add(&c[column], &field.scale(&beta[0], value));
+                }
+            }
+        }
+    }
+}
+
+/// $\sum\_l p\_l \beta\_l$, lazily summed (`LazySum`), or `None` if every coefficient of `p` is
+/// zero.
+#[inline]
+fn poly_weight<const K: usize>(field: &Fqk<K>, p: &Poly, beta: &[Ext<K>]) -> Option<Ext<K>> {
+    let mut sum = LazySum::new(field);
+    let mut any = false;
+    for (coef, b) in p.0.iter().zip(beta) {
+        if *coef != 0 {
+            sum.add(*coef, b);
+            any = true;
+        }
+    }
+    any.then(|| sum.finish())
 }
 
 /// Adds row $i'$ of $\mathbf M$, of weight $e = \widetilde{eq}(\tau\_1, \mathsf{bit}(i'))$, to the
@@ -809,16 +981,27 @@ fn add_row_weights<const K: usize>(
     e: &Ext<K>,
     apow: &[Ext<K>],
 ) {
-    let zq = field.zq();
     let beta: Vec<Ext<K>> = apow.iter().map(|p| field.mul(e, p)).collect();
-    c.par_iter_mut().zip(row.par_iter()).for_each(|(cu, poly)| {
-        for (coef, b) in poly.0.iter().zip(&beta) {
-            let coef = zq.reduce(*coef);
-            if coef != 0 {
-                *cu = field.add(cu, &field.scale(b, coef));
+    add_entries_weights(field, c, row, &beta);
+}
+
+/// The column weights of entries on consecutive columns, $c\_u \mathrel{+}= \sum\_j p\_{u,j}
+/// \beta\_j$, the columns in parallel.
+fn add_entries_weights<const K: usize>(
+    field: &Fqk<K>,
+    c: &mut [Ext<K>],
+    entries: &[Poly],
+    beta: &[Ext<K>],
+) {
+    // Each column's terms summed lazily and reduced once (`LazySum`): the same residues as adding
+    // `scale(b, coef)` term by term. Zero coefficients (most entries of M) add nothing.
+    c.par_iter_mut()
+        .zip(entries.par_iter())
+        .for_each(|(cu, poly)| {
+            if let Some(weight) = poly_weight(field, poly, beta) {
+                *cu = field.add(cu, &weight);
             }
-        }
-    });
+        });
 }
 
 /// The hypercube values of
@@ -859,7 +1042,7 @@ pub fn mstar_table<const K: usize>(
     check_e_and_eq1(l, e_matrix, eq1.len())?;
     mstar_table_with(
         ctx,
-        |i| Ok(Cow::Borrowed(&m[i][..])),
+        |i| Ok(RowTerms::whole(Cow::Borrowed(&m[i][..]))),
         e_matrix,
         |i| eq1[i],
         alpha,
@@ -882,14 +1065,21 @@ pub fn mstar_table_rows<'m, const K: usize>(
 ) -> Result<Vec<Ext<K>>> {
     check_e_and_eq1(&ctx.layout, e_matrix, eq1.len())?;
     let field = ctx.field();
-    mstar_table_with(ctx, rows, e_matrix, |i| eq1.at(field, i), alpha)
+    let mut rows = rows;
+    mstar_table_with(
+        ctx,
+        |i| rows(i).map(RowTerms::whole),
+        e_matrix,
+        |i| eq1.at(field, i),
+        alpha,
+    )
 }
 
 /// The table of [`mstar_table`] from the rows of $\mathbf M$ and the entries of
 /// $\mathrm{eq}\_1$ (checked by the callers, but the rows' shapes, checked as they are read).
 fn mstar_table_with<'m, const K: usize>(
     ctx: &Context<K>,
-    mut rows: impl FnMut(usize) -> Result<Cow<'m, [Poly]>>,
+    mut rows: impl FnMut(usize) -> Result<RowTerms<'m>>,
     e_matrix: &[Vec<u64>],
     eq1: impl Fn(usize) -> Ext<K> + Sync,
     alpha: &Ext<K>,
@@ -901,9 +1091,9 @@ fn mstar_table_with<'m, const K: usize>(
     let apow = powers(field, alpha, two_d);
     let mut c = vec![field.zero(); l.len_z];
     for i in 0..np {
-        let row = rows(i)?;
-        check_row(&row, l.len_z, d)?;
-        add_row_weights(field, &mut c, &row, &eq1(i), &apow[..d]);
+        let terms = rows(i)?;
+        check_terms(&terms, l.len_z, d)?;
+        add_row_terms_weights(field, &mut c, &terms, &eq1(i), &apow[..d]);
     }
     let mut table = vec![field.zero(); table_size(l)?];
     // First term, u0 < mu - 1: c_u alpha^{l0} for all l0 < 2d (rows in parallel).
@@ -992,6 +1182,22 @@ impl<const K: usize> MStarParts<K> {
         eq1: EqSplit<K>,
         alpha: &Ext<K>,
     ) -> Result<Self> {
+        Self::from_row_terms(ctx, |i| rows(i).map(RowTerms::whole), e_matrix, eq1, alpha)
+    }
+
+    /// [`MStarParts::from_rows`] with the rows of $\mathbf M$ by their parts
+    /// ([`hachi_co_core::MRows::row_terms`]): the same parts, as the column weights are the same
+    /// (`add_row_terms_weights`).
+    ///
+    /// # Errors
+    /// As [`MStarParts::from_rows`].
+    pub fn from_row_terms<'m>(
+        ctx: &Context<K>,
+        mut rows: impl FnMut(usize) -> Result<RowTerms<'m>>,
+        e_matrix: &[Vec<u64>],
+        eq1: EqSplit<K>,
+        alpha: &Ext<K>,
+    ) -> Result<Self> {
         let l = &ctx.layout;
         check_e_and_eq1(l, e_matrix, eq1.len())?;
         let field = ctx.field();
@@ -1013,13 +1219,9 @@ impl<const K: usize> MStarParts<K> {
         let apow = powers(field, alpha, two_d);
         let mut c = vec![field.zero(); l.len_z];
         for i in 0..np {
-            let row = rows(i)?;
-            check_row(&row, l.len_z, d)?;
-            add_row_weights(field, &mut c, &row, &eq1.at(field, i), &apow[..d]);
-            // A row built for this call is dropped in parallel (its ring elements are many).
-            if let Cow::Owned(row) = row {
-                row.into_par_iter().for_each(drop);
-            }
+            let terms = rows(i)?;
+            check_terms(&terms, l.len_z, d)?;
+            add_row_terms_weights(field, &mut c, &terms, &eq1.at(field, i), &apow[..d]);
         }
         let mut factors = vec![field.zero(); mu + np];
         factors[..l.len_z].copy_from_slice(&c);
@@ -1115,24 +1317,52 @@ pub fn claimed_sum<const K: usize>(
     y_ring: &Poly,
     alpha: &Ext<K>,
 ) -> Result<Ext<K>> {
+    claimed_sum_with(ctx, eq1.len(), |i| eq1[i], y, y_ring, alpha)
+}
+
+/// [`claimed_sum`] with $\mathrm{eq}\_1$ as an [`EqSplit`]: the same sum, without the table.
+///
+/// # Errors
+/// As [`claimed_sum`].
+pub fn claimed_sum_split<const K: usize>(
+    ctx: &Context<K>,
+    eq1: &EqSplit<K>,
+    y: &[Poly],
+    y_ring: &Poly,
+    alpha: &Ext<K>,
+) -> Result<Ext<K>> {
+    let field = ctx.field();
+    claimed_sum_with(ctx, eq1.len(), |i| eq1.at(field, i), y, y_ring, alpha)
+}
+
+/// [`claimed_sum`] with entry $i$ of $\mathrm{eq}\_1$ given by `eq1(i)`, of a table of `eq1_len`
+/// entries: the entries below $n' + d$ are read, in the order of [`claimed_sum`].
+fn claimed_sum_with<const K: usize>(
+    ctx: &Context<K>,
+    eq1_len: usize,
+    eq1: impl Fn(usize) -> Ext<K>,
+    y: &[Poly],
+    y_ring: &Poly,
+    alpha: &Ext<K>,
+) -> Result<Ext<K>> {
     let l = &ctx.layout;
     let field = ctx.field();
     check_len("y (one entry per row of M)", l.n_prime, y.len())?;
     check_len(
         "eq(tau_1) table (2^ceil(log nu) entries)",
         pow2(l.log_nu, "the eq(tau_1) table")?,
-        eq1.len(),
+        eq1_len,
     )?;
     check_len("y as a ring element", l.d, y_ring.0.len())?;
     let apow = powers(field, alpha, l.d);
     let mut a = field.zero();
-    for (yi, e) in y.iter().zip(eq1) {
+    for (i, yi) in y.iter().enumerate() {
         check_len("y (coefficients)", l.d, yi.0.len())?;
-        a = field.add(&a, &field.mul(e, &eval_at(field, &yi.0, &apow)));
+        a = field.add(&a, &field.mul(&eq1(i), &eval_at(field, &yi.0, &apow)));
     }
     let zq = field.zq();
-    for (yj, e) in y_ring.0.iter().zip(&eq1[l.n_prime..]) {
-        a = field.add(&a, &field.scale(e, zq.reduce(*yj)));
+    for (j, yj) in y_ring.0.iter().enumerate() {
+        a = field.add(&a, &field.scale(&eq1(l.n_prime + j), zq.reduce(*yj)));
     }
     Ok(a)
 }
@@ -1287,6 +1517,59 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_of_the_split_are_those_of_the_table() {
+        // Dot products of windows of eq(tau, .) with random vectors through the split
+        // (`dot_window`: each run of one `hi` against `lo`) and termwise from the whole table, in
+        // Montgomery's form and in the canonical one (a split built without it), for windows that
+        // start and end inside runs, cover whole runs, are empty, and cover the whole table.
+        let q = 134217757u64; // toy-n4
+        let f = Fqk::<4>::new(q).unwrap();
+        let mut state = 54u64;
+        for len in [0usize, 1, 2, 5, 8, 9] {
+            let mut ext = || Ext::<4>(core::array::from_fn(|_| next(&mut state) % q));
+            let tau: Vec<Ext<4>> = (0..len).map(|_| ext()).collect();
+            let whole = eq_table(&f, &tau).unwrap();
+            let mont = EqSplit::new(&f, &tau).unwrap();
+            assert!(
+                mont.mont.is_some(),
+                "the toy modulus admits Montgomery's form"
+            );
+            let s = len / 2;
+            let canonical = EqSplit {
+                hi: eq_table(&f, &tau[..len - s]).unwrap(),
+                lo: eq_table(&f, &tau[len - s..]).unwrap(),
+                s,
+                mont: None,
+            };
+            let size = whole.len();
+            let late = 3.min(size - 1);
+            let windows = [
+                (0, size),
+                (0, 1),
+                (size - 1, 1),
+                (1, size - 1),
+                (size / 3, size / 2),
+                (late, (size - late).min(7)),
+                (size / 2, 0),
+            ];
+            for (start, width) in windows {
+                let x: Vec<Ext<4>> = (0..width).map(|_| ext()).collect();
+                let want = x
+                    .iter()
+                    .zip(&whole[start..start + width])
+                    .fold(f.zero(), |acc, (a, b)| f.add(&acc, &f.mul(a, b)));
+                for (name, split) in [("Montgomery", &mont), ("canonical", &canonical)] {
+                    assert_eq!(
+                        split.dot_window(&f, start, &split.enter_all(&x)),
+                        want,
+                        "{len} coordinates, {name}, window of {width} from {start}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn m_star_and_the_quotient_by_rows_are_those_of_the_whole_matrix() {
         // Toy contexts of one and two parties, M from random public values, a random tau_1, E
         // and alpha: the table from the whole M and the whole eq table against the table from
@@ -1315,6 +1598,17 @@ mod tests {
             let rows = MRows::new(&ctx, &b_ring, &a_ring, &c, 0).unwrap();
             let eq1 = eq_table(f, &tau1).unwrap();
             let split = EqSplit::new(f, &tau1).unwrap();
+            // The claimed sum from the split: that of the whole table.
+            let mut state = seed + 200;
+            let y: Vec<Poly> = (0..l.n_prime)
+                .map(|_| Poly((0..d).map(|_| next(&mut state) % q).collect()))
+                .collect();
+            let y_ring = Poly((0..d).map(|_| next(&mut state) % q).collect());
+            assert_eq!(
+                claimed_sum_split(&ctx, &split, &y, &y_ring, &alpha).unwrap(),
+                claimed_sum(&ctx, &eq1, &y, &y_ring, &alpha).unwrap(),
+                "n = {n}, claimed sum"
+            );
             let want = mstar_table(&ctx, &m, &e_matrix, &eq1, &alpha).unwrap();
             let borrowed = |i: usize| Ok(Cow::Borrowed(&m[i][..]));
             assert_eq!(
@@ -1337,6 +1631,11 @@ mod tests {
             for x in [0, 1, want.len() / 2, want.len() - 1] {
                 assert_eq!(parts.at(f, x), want[x], "n = {n}, entry {x}");
             }
+            // The same parts from the rows by their nonzero parts (`row_terms`).
+            let terms = |i: usize| Ok(rows.row_terms(i)?);
+            let parts =
+                MStarParts::from_row_terms(&ctx, terms, &e_matrix, split.clone(), &alpha).unwrap();
+            assert_eq!(parts.table(f), want, "n = {n}, parts from the row terms");
             let short = &e_matrix[1..];
             assert!(MStarParts::from_rows(&ctx, borrowed, short, split.clone(), &alpha).is_err());
             let share = LinearShare {
@@ -1365,11 +1664,26 @@ mod tests {
                     z.0.fill(0);
                 }
             }
-            let built = |i: usize| Ok(Cow::Owned(rows.row(i)?));
+            let built = |i: usize| Ok(RowTerms::whole(Cow::Owned(rows.row(i)?)));
+            let dense_quotient = crate::quotient_share(&ctx, &m, &dense).unwrap();
             assert_eq!(
                 crate::quotient::quotient_rows(&ctx, built, &sparse, &dense.y).unwrap(),
-                crate::quotient_share(&ctx, &m, &dense).unwrap(),
+                dense_quotient,
                 "n = {n}, sparse"
+            );
+            // The rows by their nonzero parts: the same quotients, from the whole share and from
+            // the sparse one (whose blocks are partly held).
+            let terms = |i: usize| Ok(rows.row_terms(i)?);
+            assert_eq!(
+                crate::quotient::quotient_rows(&ctx, terms, &share.z_prime[..], &share.y).unwrap(),
+                quotient,
+                "n = {n}, row terms"
+            );
+            let terms = |i: usize| Ok(rows.row_terms(i)?);
+            assert_eq!(
+                crate::quotient::quotient_rows(&ctx, terms, &sparse, &dense.y).unwrap(),
+                dense_quotient,
+                "n = {n}, row terms, sparse"
             );
         }
     }

@@ -11,8 +11,9 @@ use hachi_co_core::{
 };
 use hachi_co_math::{Ext, Poly};
 use hachi_co_sumcheck::{
-    RangeProduct, claimed_sum, degree_at_nodes, eq_table, hypercube_sum, ind_rows, mle_eval,
-    mstar_eval_factorized, mstar_table, quotient_share, row_indicator, w_table,
+    EqSplit, RangeProduct, claimed_sum, degree_at_nodes, eq_table, hypercube_sum, ind_rows,
+    mle_eval, mstar_eval_factorized, mstar_eval_factorized_split, mstar_table, quotient_share,
+    row_indicator, w_table,
 };
 
 fn ext_digest(values: &[Ext<K>]) -> String {
@@ -271,6 +272,15 @@ fn rounds_final_values_and_mstar_at_a_match() {
             at_a,
             fx.ext::<K>("/sumcheck/mstar_at_a").unwrap(),
             "{}: M*(a)",
+            inst.name
+        );
+        // The verifier's form, with eq(tau_1) split: the same value.
+        let split = EqSplit::new(f, &coins.tau1).unwrap();
+        assert_eq!(
+            mstar_eval_factorized_split(ctx, &inst.m, &inst.e, &split, &coins.alpha, point)
+                .unwrap(),
+            at_a,
+            "{}: M*(a) from the split eq table",
             inst.name
         );
         let table = mstar_table(ctx, &inst.m, &inst.e, &eq1, &coins.alpha).unwrap();

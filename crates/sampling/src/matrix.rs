@@ -7,9 +7,13 @@
 //! [`uniform_mod_q`], coefficient $k$ for $X^k$. Entries can thus be generated independently and
 //! in any order (as jali expands its public matrices, `src/abdlop.rs`).
 
-use crate::prg::ShakePrg;
-use crate::uniform::uniform_mod_q;
+use crate::prg::{ShakePrg, stream_message};
+use crate::uniform::{MAX_TRIES, uniform_mod_q};
 use crate::{Error, Result};
+use hachi_co_simd::Shake128Lanes;
+
+/// The entries whose streams [`expand_entries`] squeezes in lockstep.
+const LANES: usize = 8;
 
 /// The $d$ coefficients of the entry with row-major index `index`: [`uniform_mod_q`] on the
 /// stream [`ShakePrg::new`]`(seed, domain, index)`.
@@ -25,6 +29,70 @@ pub fn expand_entry(
     q: u64,
 ) -> Result<Vec<u64>> {
     uniform_mod_q(&mut ShakePrg::new(seed, domain, index), q, d)
+}
+
+/// The entries [`expand_entry`]`(seed, domain, index, d, q)` for the indices `first .. first +
+/// count`, in order. Their streams are squeezed eight at a time in lockstep
+/// ([`Shake128Lanes`], with the vector kernels where the processor has them), and each entry's
+/// residues are drawn from its own stream as [`uniform_mod_q`] draws them: one 64-bit word
+/// (little-endian) per try, masked to the bit length of $q - 1$, kept if below $q$, at most
+/// [`MAX_TRIES`] tries per residue. Each stream is the one [`ShakePrg::new`] opens, and a lane
+/// whose entry is complete ignores its later blocks, so the entries are those of
+/// [`expand_entry`].
+///
+/// # Errors
+/// As [`expand_entry`].
+pub fn expand_entries(
+    seed: &[u8; 32],
+    domain: &[u8],
+    first: u64,
+    count: usize,
+    d: usize,
+    q: u64,
+) -> Result<Vec<Vec<u64>>> {
+    match q {
+        0 => return Err(Error::EmptyRange),
+        // `uniform_below(1)` is 0 and reads nothing.
+        1 => return Ok(vec![vec![0; d]; count]),
+        _ => {}
+    }
+    let mask = u64::MAX >> (q - 1).leading_zeros();
+    let mut out = Vec::with_capacity(count);
+    let mut start = 0;
+    while start < count {
+        let lanes = (count - start).min(LANES);
+        let messages: Vec<Vec<u8>> = (0..lanes)
+            .map(|k| stream_message(seed, domain, first + (start + k) as u64))
+            .collect();
+        let refs: Vec<&[u8]> = messages.iter().map(Vec::as_slice).collect();
+        let mut streams = Shake128Lanes::new(&refs);
+        let mut entries: Vec<Vec<u64>> = (0..lanes).map(|_| Vec::with_capacity(d)).collect();
+        let mut tries = vec![0u32; lanes];
+        let mut blocks = vec![[0u8; Shake128Lanes::RATE]; lanes];
+        while entries.iter().any(|e| e.len() < d) {
+            streams.squeeze(&mut blocks);
+            for ((entry, failed), block) in entries.iter_mut().zip(&mut tries).zip(&blocks) {
+                for word in block.as_chunks::<8>().0 {
+                    if entry.len() == d {
+                        break;
+                    }
+                    let w = u64::from_le_bytes(*word) & mask;
+                    if w < q {
+                        entry.push(w);
+                        *failed = 0;
+                    } else {
+                        *failed += 1;
+                        if *failed == MAX_TRIES {
+                            return Err(Error::RejectionLimit(MAX_TRIES));
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(entries);
+        start += lanes;
+    }
+    Ok(out)
 }
 
 /// The columns `columns` of the matrix of [`expand`]: entry $(i, j)$ for $j$ in the range, at
@@ -57,10 +125,14 @@ pub fn expand_columns(
     let cols64 = cols as u64;
     (0..rows as u64)
         .map(|i| {
-            columns
-                .clone()
-                .map(|j| expand_entry(seed, domain, i * cols64 + j as u64, d, q))
-                .collect()
+            expand_entries(
+                seed,
+                domain,
+                i * cols64 + columns.start as u64,
+                columns.len(),
+                d,
+                q,
+            )
         })
         .collect()
 }
@@ -89,10 +161,6 @@ pub fn expand(
     }
     let cols64 = cols as u64;
     (0..rows as u64)
-        .map(|i| {
-            (0..cols64)
-                .map(|j| expand_entry(seed, domain, i * cols64 + j, d, q))
-                .collect()
-        })
+        .map(|i| expand_entries(seed, domain, i * cols64, cols, d, q))
         .collect()
 }

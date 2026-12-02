@@ -469,6 +469,15 @@ pub trait BasePcs<const K: usize>: Send + Sync {
         openings.map(|opening| check_opening_words(self, &opening))
     }
 
+    /// Called by Hachi-Co's verifier before it checks the $3n$ openings of a proof, with
+    /// [`BasePcs::end_openings`] after them, so that a scheme may share work among the openings
+    /// and free it afterwards (Hachi keeps the public matrices that the $n$ openings of each
+    /// chain expand). It must not change any verdict. By default nothing.
+    fn begin_openings(&self) {}
+
+    /// The end of the openings that [`BasePcs::begin_openings`] began. By default nothing.
+    fn end_openings(&self) {}
+
     /// A digest of the scheme's own public parameters. Hachi-Co absorbs it into the statement
     /// of every proof (`6_Collaborative_Hachi.tex`:294-297: $\mathsf{pp}\_{\mathsf{PCS}}$ is part
     /// of $\mathsf{pp}$), so that a proof is bound to the base PCS it was made with. Two

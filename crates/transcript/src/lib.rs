@@ -31,20 +31,21 @@
 //! SHAKE128 chaining with framed labels) with the Hachi-Co tag, explicit operation names, an
 //! attempt counter for Fiat–Shamir with aborts, forks for the per-prover sub-proofs (plan,
 //! WP5), and ratcheting challenges. `tests/fixtures/gen_kat.py` reimplements it with Python's
-//! `hashlib.shake_128` for the known-answer tests.
+//! `hashlib.shake_128` for the known-answer tests. SHAKE128 is `hachi-co-simd`'s, on the
+//! processor's fastest Keccak permutation, with the bytes of the `shake` crate.
 
 // Ported from jali (MIT): src/transcript.rs (framed labels, challenge_seed).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use shake::{ExtendableOutput, Shake128, Shake128Reader, Update, XofReader};
+use hachi_co_simd::{Shake128, Shake128Reader};
 
 /// The protocol tag, the operation name of [`Transcript::new`].
 pub const TAG: &[u8] = b"HACHI-CO-v1";
 
 /// Errors of the transcript. (Display and `std::error::Error` are implemented by hand: this crate
-/// depends on `shake` only.)
+/// depends on `hachi-co-simd`'s SHAKE128 only.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// [`Transcript::challenge_u64_below`] was called with $n = 0$: the range $[0, n)$ is empty.

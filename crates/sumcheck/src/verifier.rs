@@ -1,6 +1,7 @@
 //! The verifier of the collaborative sumcheck (`5_Building_Blocks.tex`:308-366; oracle
 //! `sumcheck.verify` and `sumcheck.mstar_eval_factorized`), with the openings of the base PCS.
 
+use crate::arith::{Arith, Montgomery};
 use crate::blinder::blinder_weights;
 use crate::driver::{
     LABEL_COMMIT_G0, LABEL_COMMIT_G1, LABEL_COMMIT_W, LABEL_FINAL_G0, LABEL_FINAL_G1,
@@ -11,20 +12,22 @@ use crate::error::{Error, Result, VerifyError, check_len, pow2};
 use crate::interp::Nodes;
 use crate::quotient::check_matrix;
 use crate::tables::{
-    RangeProduct, claimed_sum, column_weights, column_weights_rows, ind_rows, powers,
+    EqSplit, RangeProduct, claimed_sum_split, column_weights, column_weights_rows, ind_rows, powers,
 };
 use crate::transcript::{Claim, ClaimedPoly, FinalClaims, SumcheckTranscript};
 use core::ops::Range;
 use hachi_co_core::base_pcs::{OpeningKind, OpeningWords};
-use hachi_co_core::{BasePcs, Challenger, Context, Layout, Poly};
+use hachi_co_core::{BasePcs, Challenger, Context, Layout, MatrixRows, Poly};
 use hachi_co_math::{Ext, Fqk};
 use hachi_co_params::PadRule;
+use rayon::prelude::*;
 
-/// The rows of $\mathbf M$ for a verifier that reads them one at a time
-/// ([`hachi_co_core::MRows::row`]) instead of holding $\mathbf M$ whole: row $i$ for
-/// $i \lt n'$, each read once and in order.
+/// The rows of $\mathbf M$ for a verifier that reads them one at a time instead of holding
+/// $\mathbf M$ whole: row $i$ for $i \lt n'$, each read once and in order, by its nonzero parts
+/// ([`hachi_co_core::MRows`]) or whole (a function that forms row $i$,
+/// [`hachi_co_core::MatrixRows`]).
 #[derive(Clone, Copy)]
-pub struct RowSource<'a>(pub &'a (dyn Fn(usize) -> hachi_co_core::Result<Vec<Poly>> + Sync));
+pub struct RowSource<'a>(pub &'a dyn MatrixRows);
 
 impl core::fmt::Debug for RowSource<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -33,7 +36,7 @@ impl core::fmt::Debug for RowSource<'_> {
 }
 
 impl PartialEq for RowSource<'_> {
-    /// The same function.
+    /// The same source.
     fn eq(&self, other: &Self) -> bool {
         core::ptr::addr_eq(self.0, other.0)
     }
@@ -334,9 +337,9 @@ pub fn mstar_eval_factorized<const K: usize>(
     check_matrix(m, l.n_prime, l.len_z, l.d)?;
     mstar_eval_with(
         ctx,
-        |f, apow| Ok(column_weights(f, m, eq1, apow)),
+        |f, apow, eq1_rows| Ok(column_weights(f, m, eq1_rows, apow)),
         e_matrix,
-        eq1,
+        Eq1::Table(eq1),
         alpha,
         point,
     )
@@ -360,21 +363,96 @@ pub fn mstar_eval_factorized_rows<const K: usize>(
     let l = &ctx.layout;
     mstar_eval_with(
         ctx,
-        |f, apow| column_weights_rows(f, rows.0, l.n_prime, l.len_z, l.d, eq1, apow),
+        |f, apow, eq1_rows| column_weights_rows(f, rows.0, l.n_prime, l.len_z, l.d, eq1_rows, apow),
         e_matrix,
-        eq1,
+        Eq1::Table(eq1),
         alpha,
         point,
     )
+}
+
+/// [`mstar_eval_factorized_rows`] with $\mathrm{eq}\_1$ as an [`EqSplit`]: the same value, without
+/// the $2^{\lceil \log \nu \rceil}$ table (8 GiB at secure100-l24-n8-a8). The entries below
+/// $n' + d$ are formed one by one, and each window of the last term is dotted with
+/// $\mathrm{eq}\_U$ through the split (`EqSplit::dot_window`).
+///
+/// # Errors
+/// As [`mstar_eval_factorized_rows`].
+pub fn mstar_eval_factorized_rows_split<const K: usize>(
+    ctx: &Context<K>,
+    rows: RowSource<'_>,
+    e_matrix: &[Vec<u64>],
+    eq1: &EqSplit<K>,
+    alpha: &Ext<K>,
+    point: &[Ext<K>],
+) -> Result<Ext<K>> {
+    let l = &ctx.layout;
+    mstar_eval_with(
+        ctx,
+        |f, apow, eq1_rows| column_weights_rows(f, rows.0, l.n_prime, l.len_z, l.d, eq1_rows, apow),
+        e_matrix,
+        Eq1::Split(eq1),
+        alpha,
+        point,
+    )
+}
+
+/// [`mstar_eval_factorized`] with $\mathrm{eq}\_1$ as an [`EqSplit`]: the same value, without the
+/// table.
+///
+/// # Errors
+/// As [`mstar_eval_factorized`].
+pub fn mstar_eval_factorized_split<const K: usize>(
+    ctx: &Context<K>,
+    m: &[Vec<Poly>],
+    e_matrix: &[Vec<u64>],
+    eq1: &EqSplit<K>,
+    alpha: &Ext<K>,
+    point: &[Ext<K>],
+) -> Result<Ext<K>> {
+    let l = &ctx.layout;
+    check_matrix(m, l.n_prime, l.len_z, l.d)?;
+    mstar_eval_with(
+        ctx,
+        |f, apow, eq1_rows| Ok(column_weights(f, m, eq1_rows, apow)),
+        e_matrix,
+        Eq1::Split(eq1),
+        alpha,
+        point,
+    )
+}
+
+/// $\mathrm{eq}\_1 = \widetilde{eq}(\tau\_1, \cdot)$ for [`mstar_eval_with`]: the whole table or its
+/// split.
+#[derive(Clone, Copy)]
+enum Eq1<'e, const K: usize> {
+    Table(&'e [Ext<K>]),
+    Split(&'e EqSplit<K>),
+}
+
+impl<const K: usize> Eq1<'_, K> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Table(t) => t.len(),
+            Self::Split(s) => s.len(),
+        }
+    }
+
+    fn at(&self, f: &Fqk<K>, i: usize) -> Ext<K> {
+        match self {
+            Self::Table(t) => t[i],
+            Self::Split(s) => s.at(f, i),
+        }
+    }
 }
 
 /// The evaluation of [`mstar_eval_factorized`] with the column weights $c\_u$ given by
 /// `weights` (from the field and $\alpha^0, \dots, \alpha^{d-1}$).
 fn mstar_eval_with<const K: usize>(
     ctx: &Context<K>,
-    weights: impl FnOnce(&Fqk<K>, &[Ext<K>]) -> Result<Vec<Ext<K>>>,
+    weights: impl FnOnce(&Fqk<K>, &[Ext<K>], &[Ext<K>]) -> Result<Vec<Ext<K>>>,
     e_matrix: &[Vec<u64>],
-    eq1: &[Ext<K>],
+    eq1: Eq1<'_, K>,
     alpha: &Ext<K>,
     point: &[Ext<K>],
 ) -> Result<Ext<K>> {
@@ -404,15 +482,17 @@ fn mstar_eval_with<const K: usize>(
         square = f.square(&square);
     }
     let apow = powers(f, alpha, d + 1);
-    let c = weights(f, &apow[..d])?;
-    let dot = |x: &[Ext<K>], y: &[Ext<K>]| {
-        x.iter()
-            .zip(y)
-            .fold(f.zero(), |acc, (a, b)| f.add(&acc, &f.mul(a, b)))
-    };
-    let t1a = f.mul(&dot(&eq_u[..l.len_z], &c), &a_sum);
+    // The entries of eq1 below n' + d, read by the first two terms (and the column weights).
+    let head: Vec<Ext<K>> = (0..np + d).map(|i| eq1.at(f, i)).collect();
+    let c = weights(f, &apow[..d], &head[..np])?;
+    // The dot products below run on eq_u in Montgomery's form when q allows it (canonical
+    // otherwise): each product of a Montgomery element by a canonical one is canonical, and the
+    // sums are reduced once per `wide_capacity` products, in parallel chunks. The same field
+    // elements as the termwise sums (`Arith`).
+    let lazy = LazyDots::new(f, &eq_u);
+    let t1a = f.mul(&lazy.dot(0, &c[..l.len_z]), &a_sum);
     let ad1 = f.add(&apow[d], &one);
-    let t1b = f.neg(&f.mul(&f.mul(&ad1, &a_sum), &dot(&eq1[..np], &eq_u[mu..mu + np])));
+    let t1b = f.neg(&f.mul(&f.mul(&ad1, &a_sum), &lazy.dot(mu, &head[..np])));
     let zq = f.zq();
     let mut inner = f.zero();
     for (j0, row) in e_matrix.iter().enumerate() {
@@ -423,18 +503,95 @@ fn mstar_eval_with<const K: usize>(
                 row_sum = f.add(&row_sum, &f.scale(e, coef));
             }
         }
-        inner = f.add(&inner, &f.mul(&eq1[np + j0], &row_sum));
+        inner = f.add(&inner, &f.mul(&head[np + j0], &row_sum));
     }
     let t2 = f.mul(&eq_u[l.u], &inner);
-    let mut t3 = f.zero();
-    for (l0, el) in eq_l.iter().enumerate().skip(d) {
-        let start = np + d + (l0 - d) * (mu + np);
-        t3 = f.add(
-            &t3,
-            &f.mul(el, &dot(&eq_u[..mu + np], &eq1[start..start + mu + np])),
-        );
-    }
+    // The windows of eq1 for L = d, ..., 2d - 1, each dotted with eq_u, in parallel: from the
+    // table, or through the split with eq_u in the split's working form.
+    let entered = match eq1 {
+        Eq1::Table(_) => Vec::new(),
+        Eq1::Split(split) => split.enter_all(&eq_u[..mu + np]),
+    };
+    let t3 = (d..eq_l.len())
+        .into_par_iter()
+        .map(|l0| {
+            let start = np + d + (l0 - d) * (mu + np);
+            let window = match eq1 {
+                Eq1::Table(table) => lazy.dot_seq(0, &table[start..start + mu + np]),
+                Eq1::Split(split) => split.dot_window(f, start, &entered),
+            };
+            f.mul(&eq_l[l0], &window)
+        })
+        .reduce(|| f.zero(), |x, y| f.add(&x, &y));
     Ok(f.add(&f.add(&t1a, &t1b), &f.add(&t2, &t3)))
+}
+
+/// The dot products of a fixed table `eq` (from `offset` on) with canonical vectors, lazily
+/// reduced: `eq` is entered once into Montgomery's form when [`Montgomery::new`] accepts $q$ (the
+/// canonical form otherwise), and each product of an entered element by a canonical one is a
+/// canonical product summed in [`Arith::mul_wide`] and reduced once per
+/// [`Arith::wide_capacity`] products. The results are the field elements of the termwise sums
+/// $\sum_i \mathrm{eq}_{offset + i} y_i$.
+enum LazyDots<'a, const K: usize> {
+    Montgomery(Montgomery<K>, Vec<Ext<K>>, &'a Fqk<K>),
+    Canonical(&'a [Ext<K>], &'a Fqk<K>),
+}
+
+impl<'a, const K: usize> LazyDots<'a, K> {
+    fn new(f: &'a Fqk<K>, eq: &'a [Ext<K>]) -> Self {
+        match Montgomery::<K>::new(f.zq().modulus()) {
+            Some(m) => {
+                let entered = eq.par_iter().map(|x| m.enter(x)).collect();
+                Self::Montgomery(m, entered, f)
+            }
+            None => Self::Canonical(eq, f),
+        }
+    }
+
+    /// $\sum_i \mathrm{eq}_{offset + i} y_i$, in parallel chunks.
+    fn dot(&self, offset: usize, y: &[Ext<K>]) -> Ext<K> {
+        match self {
+            Self::Montgomery(m, eq, f) => par_dot(m, f, &eq[offset..offset + y.len()], y),
+            Self::Canonical(eq, f) => par_dot(*f, f, &eq[offset..offset + y.len()], y),
+        }
+    }
+
+    /// [`LazyDots::dot`] on the calling thread (for callers that run in parallel already).
+    fn dot_seq(&self, offset: usize, y: &[Ext<K>]) -> Ext<K> {
+        match self {
+            Self::Montgomery(m, eq, f) => seq_dot(m, f, &eq[offset..offset + y.len()], y),
+            Self::Canonical(eq, f) => seq_dot(*f, f, &eq[offset..offset + y.len()], y),
+        }
+    }
+}
+
+/// $\sum_i x_i y_i$ for $x$ in the working form of `a` and $y$ canonical, chunk by chunk of
+/// [`Arith::wide_capacity`] products, the chunks' canonical sums added in `f`.
+fn seq_dot<const K: usize, A: Arith<K>>(a: &A, f: &Fqk<K>, x: &[Ext<K>], y: &[Ext<K>]) -> Ext<K> {
+    let cap = a.wide_capacity().max(1);
+    x.chunks(cap)
+        .zip(y.chunks(cap))
+        .fold(f.zero(), |acc, (xs, ys)| {
+            let mut wide = [0u128; K];
+            for (p, q) in xs.iter().zip(ys) {
+                a.mul_wide(&mut wide, p, q);
+            }
+            f.add(&acc, &a.reduce_wide(&wide))
+        })
+}
+
+/// [`seq_dot`] over parallel blocks of chunks.
+fn par_dot<const K: usize, A: Arith<K> + Sync>(
+    a: &A,
+    f: &Fqk<K>,
+    x: &[Ext<K>],
+    y: &[Ext<K>],
+) -> Ext<K> {
+    const BLOCK: usize = 1 << 14;
+    x.par_chunks(BLOCK)
+        .zip(y.par_chunks(BLOCK))
+        .map(|(xs, ys)| seq_dot(a, f, xs, ys))
+        .reduce(|| f.zero(), |p, q| f.add(&p, &q))
 }
 
 /// $\sum$ of field elements.
@@ -501,7 +658,7 @@ fn check_merged<const K: usize, P: BasePcs<K>>(
 /// absorb the final values; derive the context of every opening ([`Challenger::context`] with
 /// [`opening_label`]). It computes:
 /// - $H\_{0,0} = \rho \sum\_p G\_{0,p}$ and $H\_{1,0} = a + \rho \sum\_p G\_{1,p}$, with the claimed sum
-///   $a$ of [`claimed_sum`] (lines 308-312);
+///   $a$ of [`claimed_sum`](crate::claimed_sum) (lines 308-312);
 /// - for every round, `round_<r>_H0`: $H\_{0,r-1}(a\_{r-1}) = H\_{0,r}(0) + H\_{0,r}(1)$, and
 ///   `round_<r>_H1` likewise, with $H\_{i,r}(0)$ and $H\_{i,r}(a\_r)$ interpolated from the values at
 ///   $1, \dots, d\_i + 1$ ([`Nodes`]; lines 333-343);
@@ -564,8 +721,9 @@ pub fn verify_checks<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
     let rho = f.reduce(&coins.rho);
     let alpha = f.reduce(&coins.alpha);
     let tau0: Vec<Ext<K>> = coins.tau0.iter().map(|t| f.reduce(t)).collect();
-    let eq1 = eq_table(f, &coins.tau1)?;
-    let a_claim = claimed_sum(ctx, &eq1, public.y, public.y_ring, &alpha)?;
+    // eq(tau_1) as two half tables: the whole table (2^ceil(log nu) entries) is never formed.
+    let eq1 = EqSplit::new(f, &coins.tau1)?;
+    let a_claim = claimed_sum_split(ctx, &eq1, public.y, public.y_ring, &alpha)?;
     let mut prev0 = f.mul(&rho, &sum(f, &transcript.g0_sums));
     let mut prev1 = f.add(&a_claim, &f.mul(&rho, &sum(f, &transcript.g1_sums)));
     let mut checks = Vec::with_capacity(2 * l.ell_pp + 2);
@@ -599,6 +757,7 @@ pub fn verify_checks<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
     let weights0 = blinder_weights(f, &point, l.d0);
     let weights1 = blinder_weights(f, &point, l.d1);
     let mut openings = Vec::with_capacity(3 * l.n);
+    pcs.begin_openings();
     for p0 in 0..l.n {
         let party = p0 + 1;
         let contexts = ClaimedPoly::ORDER.map(|poly| ch.context(&opening_label(party, poly)));
@@ -662,14 +821,17 @@ pub fn verify_checks<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
             });
         }
     }
+    pcs.end_openings();
     // V's own F_{0,p}(a) and F_{1,p}(a).
     let eq_u = eq_table(f, &point[..l.ell_u])?;
     let range_sum = |rows: &Range<usize>| sum(f, &eq_u[rows.clone()]);
     let ind = range_sum(&ind_rows(l));
     let eq_tau_a = eq_eval(f, &tau0[..l.ell_pp], &point)?;
     let mstar = match public.rows {
-        Some(rows) => mstar_eval_factorized_rows(ctx, rows, public.e_matrix, &eq1, &alpha, &point)?,
-        None => mstar_eval_factorized(ctx, public.m, public.e_matrix, &eq1, &alpha, &point)?,
+        Some(rows) => {
+            mstar_eval_factorized_rows_split(ctx, rows, public.e_matrix, &eq1, &alpha, &point)?
+        }
+        None => mstar_eval_factorized_split(ctx, public.m, public.e_matrix, &eq1, &alpha, &point)?,
     };
     let range = RangeProduct::new(f.zq(), ctx.b());
     let one = f.one();

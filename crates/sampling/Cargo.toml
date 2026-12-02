@@ -8,12 +8,13 @@ description = "Samplers for Hachi-Co: SHAKE-based PRG, exact uniform and short s
 publish = false
 
 [dependencies]
+hachi-co-simd.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 rand.workspace = true
-shake.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+shake.workspace = true
 rand_chacha.workspace = true
 serde_json.workspace = true

@@ -743,6 +743,13 @@ fn masked_fold<const K: usize>(
     // for the attempts: the transforms of A are not held next to the witness (`block_columns`).
     let step = block_columns(FOLD_BLOCK_BYTES, a_mat.len(), ctx.d());
     let n_d = ctx.choices.n_d;
+    // v = D [w-hat, w0-hat, t0-hat] (step 2(a)) splits by columns: D's columns of w-hat times
+    // w-hat, which no attempt changes, formed once here, plus the other columns times the
+    // attempt's [w0-hat, t0-hat]. Both products are exact modulo q, so v is the same.
+    let split = w_hat.len().min(d_mat.first().map_or(0, Vec::len));
+    let d_w: Vec<&[Poly]> = d_mat.iter().map(|row| &row[..split]).collect();
+    let d_rest: Vec<&[Poly]> = d_mat.iter().map(|row| &row[split..]).collect();
+    let v_w = ring.mat_vec_short_rows(&d_w, &w_hat[..split], digit_bound(b))?;
     for attempt in 0..hiding.attempts() {
         // Step 2(a).
         let s0 = draw_masks(ctx, &gauss, seed, attempt, 0, width)?;
@@ -755,10 +762,15 @@ fn masked_fold<const K: usize>(
         }
         let w0_hat = g_inv(ring, b, delta, core::slice::from_ref(&w0))?;
         let t0_hat = g_inv(ring, b, delta, &t0)?;
-        let mut columns = w_hat.to_vec();
+        let mut columns = w_hat[split..].to_vec();
         columns.extend_from_slice(&w0_hat);
         columns.extend_from_slice(&t0_hat);
-        let v = ring.mat_vec_short(d_mat, &columns, digit_bound(b))?;
+        let v_rest = ring.mat_vec_short_rows(&d_rest, &columns, digit_bound(b))?;
+        let v = v_w
+            .iter()
+            .zip(&v_rest)
+            .map(|(x, y)| ring.add(x, y))
+            .collect::<hachi_co_math::Result<Vec<_>>>()?;
         debug_assert_eq!(v.len(), n_d);
         let mut attempt_fs = fs.clone();
         attempt_fs.polys(LABEL_V, &v);
@@ -1647,9 +1659,11 @@ fn verify_sumcheck<const K: usize>(
         &coins[1..=params.table_vars],
         &coins[1 + params.table_vars..],
     );
-    let d_mat = ctx.matrix(b"D", index, ctx.choices.n_d, params.d_cols())?;
-    let b_mat = ctx.matrix(b"B", index, ctx.choices.n_b, layout.chunks() * n_a * delta)?;
-    let a_mat = ctx.matrix(b"A", index, n_a, layout.width(delta))?;
+    // The verifier's matrices, from its cache when it checks several openings
+    // (`Ctx::cache_matrices`).
+    let d_mat = ctx.matrix_shared(b"D", index, ctx.choices.n_d, params.d_cols())?;
+    let b_mat = ctx.matrix_shared(b"B", index, ctx.choices.n_b, layout.chunks() * n_a * delta)?;
+    let a_mat = ctx.matrix_shared(b"A", index, n_a, layout.width(delta))?;
     let a_rand = rand_matrix(ctx, params)?;
     let public = Public {
         params,

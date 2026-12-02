@@ -281,3 +281,70 @@ impl<const K: usize> Fqk<K> {
         Some(self.scale(&r, norm_inv))
     }
 }
+
+/// A sum $\sum_j c_j w_j$ of elements $w_j$ of $\mathbb F_{q^k}$ (canonical, as the field returns
+/// them) weighted by integers $c_j$ read modulo $q$, accumulated per coordinate in `u128` without
+/// reduction and reduced once by [`LazySum::finish`]. Every `chunk` terms the coordinates are
+/// folded back below $q$, so that no sum overflows: a term is below $(q - 1)^2$, and `chunk` is
+/// the largest count of such terms that fits in a `u128` next to a folded value below $q$ (more
+/// than $2^{14}$ for $q \lt 2^{57}$, so the folds never happen at the presets' $q$).
+pub struct LazySum<'a, const K: usize> {
+    field: &'a Fqk<K>,
+    q: u64,
+    acc: [u128; K],
+    since: usize,
+    chunk: usize,
+}
+
+impl<'a, const K: usize> LazySum<'a, K> {
+    /// An empty sum over `field`.
+    pub fn new(field: &'a Fqk<K>) -> Self {
+        let q = field.zq().modulus();
+        let top = u128::from(q - 1) * u128::from(q - 1);
+        let chunk = (u128::MAX - u128::from(q))
+            .checked_div(top)
+            .map_or(usize::MAX, |c| usize::try_from(c).unwrap_or(usize::MAX));
+        Self {
+            field,
+            q,
+            acc: [0; K],
+            since: 0,
+            chunk: chunk.max(1),
+        }
+    }
+
+    /// Adds $c w$, with $c$ read modulo $q$ and $w$ canonical.
+    #[inline(always)]
+    pub fn add(&mut self, c: u64, w: &Ext<K>) {
+        let c = if c >= self.q {
+            self.field.zq().reduce(c)
+        } else {
+            c
+        };
+        let c = u128::from(c);
+        for (a, x) in self.acc.iter_mut().zip(&w.0) {
+            debug_assert!(*x < self.q, "the weights are canonical");
+            *a += c * u128::from(*x);
+        }
+        self.since += 1;
+        if self.since == self.chunk {
+            let zq = self.field.zq();
+            for a in &mut self.acc {
+                *a = u128::from(zq.reduce_u128(*a));
+            }
+            self.since = 0;
+        }
+    }
+
+    /// The terms between two folds of the coordinates below $q$.
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    /// The sum, reduced.
+    #[inline(always)]
+    pub fn finish(self) -> Ext<K> {
+        let zq = self.field.zq();
+        Ext(core::array::from_fn(|i| zq.reduce_u128(self.acc[i])))
+    }
+}

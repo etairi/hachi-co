@@ -227,8 +227,8 @@ fn eval_inner<const K: usize, P: BasePcs<K>, C: Comm, R: PartyRandomness<K>, H: 
         check_relation(ctx, &conv.public, &r2l.v, &r2l.c, u)?;
         let e = e_matrix(ctx, &conv.public.v_point)?;
         // The driver reads M twice, for the quotient and for M*, with the commitments in between:
-        // it builds each row when it reads it (`MRows`, the rows of `build_m`, from public
-        // values), so that M is never held whole.
+        // it builds each row when it reads it, by its nonzero parts (`MRows::row_terms`, the rows
+        // of `build_m`, from public values), so that neither M nor a whole row is held.
         let pv = &conv.public;
         let rows = MRows::new(ctx, &pv.b_ring, &pv.a_ring, &r2l.c, r2l.j_star)?;
         if let Some(share) = lean_share {
@@ -238,7 +238,7 @@ fn eval_inner<const K: usize, P: BasePcs<K>, C: Comm, R: PartyRandomness<K>, H: 
                 comm,
                 rng,
                 ch,
-                |i| Ok(rows.row(i)?),
+                |i| Ok(rows.row_terms(i)?),
                 &e,
                 share,
             )?
@@ -249,7 +249,7 @@ fn eval_inner<const K: usize, P: BasePcs<K>, C: Comm, R: PartyRandomness<K>, H: 
                 comm,
                 rng,
                 ch,
-                |i| Ok(rows.row(i)?),
+                |i| Ok(rows.row_terms(i)?),
                 &e,
                 &r2l.share,
             )?

@@ -1,0 +1,14 @@
+[package]
+name = "hachi-co-simd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The only unsafe code of Hachi-Co: vector kernels chosen at run time (several Keccak-f[1600] states at once with AVX2 and AVX-512), each returning what the portable code returns"
+publish = false
+
+[dependencies]
+keccak.workspace = true
+
+[dev-dependencies]
+shake.workspace = true
