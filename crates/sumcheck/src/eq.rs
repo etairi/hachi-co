@@ -122,6 +122,101 @@ pub fn mle_eval<const K: usize>(
     Ok(t[0])
 }
 
+/// $\sum\_{u \lt \mathit{len}} \widetilde{eq}(\mathbf a, \mathsf{bit}(u)) \cdot
+/// \widetilde{eq}(\boldsymbol\tau, \mathsf{bit}(c + u))$: the dot product of the first `len`
+/// entries of [`eq_table`]$(\mathbf a)$ with the entries $c, \dots, c + \mathit{len} - 1$ of
+/// [`eq_table`]$(\boldsymbol\tau)$, without either table.
+///
+/// $[0, \mathit{len})$ is cut into dyadic blocks $u = s + v$, $v \lt 2^m$, $s$ a multiple of $2^m$
+/// (one per set bit of `len`). Over a block, the factor of $\mathbf a$ is a fixed product over the
+/// bits of $s$ above $m$ times a product over the bits of $v$, and $\mathsf{bit}(c + s + v)$ is the
+/// addition of $v$ to $C = c + s$: its low $m$ bits come from a carry chain, its high bits are
+/// those of $\lfloor C / 2^m \rfloor + \mathit{carry}$. A recursion over the low bits with the two
+/// carry states sums the products over all $v$, and two products over the high bits close the block:
+/// $O(|\mathbf a| (|\mathbf a| + |\boldsymbol\tau|))$ products in all, instead of `len`. The sum of
+/// the same products regrouped, so the same field element.
+///
+/// # Errors
+/// [`Error::Parameter`] unless $\mathit{len} \le 2^{|\mathbf a|}$ and
+/// $c + \mathit{len} \le 2^{|\boldsymbol\tau|}$.
+pub fn eq_shifted_dot<const K: usize>(
+    field: &Fqk<K>,
+    a: &[Ext<K>],
+    tau: &[Ext<K>],
+    c: usize,
+    len: usize,
+) -> Result<Ext<K>> {
+    let (k, s) = (a.len(), tau.len());
+    let fits = |bits: usize, n: usize| bits >= usize::BITS as usize || n <= 1usize << bits;
+    if !fits(k, len) || !c.checked_add(len).is_some_and(|end| fits(s, end)) {
+        return Err(Error::Parameter(format!(
+            "a window of {len} entries at {c} of tables of 2^{k} and 2^{s} entries"
+        )));
+    }
+    let one = field.one();
+    let zero = field.zero();
+    // The factors of bit position t (least significant first): (value at 0, value at 1).
+    let psi: Vec<[Ext<K>; 2]> = (0..k)
+        .map(|t| {
+            let x = field.reduce(&a[k - 1 - t]);
+            [field.sub(&one, &x), x]
+        })
+        .collect();
+    let phi: Vec<[Ext<K>; 2]> = (0..s)
+        .map(|t| {
+            let x = field.reduce(&tau[s - 1 - t]);
+            [field.sub(&one, &x), x]
+        })
+        .collect();
+    // Bit t of an index of eq(tau, .): its factor, and 0 for a set bit past the table.
+    let phi_at = |t: usize, bit: usize| -> Ext<K> {
+        match phi.get(t) {
+            Some(factors) => factors[bit],
+            None if bit == 0 => one,
+            None => zero,
+        }
+    };
+    // eq(tau, .) over the bits from m on, for the index whose bits there are those of x.
+    let high = |m: usize, x: usize| -> Ext<K> {
+        let in_table = if m < s { x >> (s - m) == 0 } else { x == 0 };
+        if !in_table {
+            return zero;
+        }
+        (m..s).fold(one, |acc, t| field.mul(&acc, &phi[t][(x >> (t - m)) & 1]))
+    };
+    let mut total = zero;
+    let mut start = 0usize;
+    for m in (0..=k.min(usize::BITS as usize - 1)).rev() {
+        if (len >> m) & 1 == 0 {
+            continue;
+        }
+        let fixed = (m..k).fold(one, |acc, t| field.mul(&acc, &psi[t][(start >> t) & 1]));
+        let base = c + start;
+        // sums[carry]: the products over the bits below t of every v, by the carry into bit t.
+        let mut sums = [one, zero];
+        for (t, psi_t) in psi.iter().enumerate().take(m) {
+            let bit = (base >> t) & 1;
+            let mut next = [zero, zero];
+            for (carry, sum) in sums.iter().enumerate() {
+                for (v, factor) in psi_t.iter().enumerate() {
+                    let total_bit = bit + v + carry;
+                    let term = field.mul(&field.mul(sum, factor), &phi_at(t, total_bit & 1));
+                    next[total_bit >> 1] = field.add(&next[total_bit >> 1], &term);
+                }
+            }
+            sums = next;
+        }
+        let top = base >> m;
+        let block = field.add(
+            &field.mul(&sums[0], &high(m, top)),
+            &field.mul(&sums[1], &high(m, top + 1)),
+        );
+        total = field.add(&total, &field.mul(&fixed, &block));
+        start += 1 << m;
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +227,42 @@ mod tests {
         Ext(core::array::from_fn(|c| {
             (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (8 * c as u64 + 3)) % Q
         }))
+    }
+
+    #[test]
+    fn the_shifted_dot_is_the_dot_of_the_tables() {
+        // Every window of every length at every offset, against the termwise dot product of the
+        // two tables, for points of 0 to 5 and 0 to 8 coordinates (the shift crosses the bits of
+        // the first table and the carries reach the top of the second); and windows that do not
+        // fit are refused.
+        let f = Fqk::<4>::new(Q).unwrap();
+        for (k, s) in [
+            (0usize, 0usize),
+            (0, 3),
+            (1, 1),
+            (2, 5),
+            (3, 3),
+            (3, 7),
+            (4, 8),
+            (5, 8),
+        ] {
+            let a: Vec<Ext<4>> = (0..k as u64).map(|j| ext(j + 101)).collect();
+            let tau: Vec<Ext<4>> = (0..s as u64).map(|j| ext(j + 211)).collect();
+            let (ta, tt) = (eq_table(&f, &a).unwrap(), eq_table(&f, &tau).unwrap());
+            for len in 0..=ta.len().min(tt.len()) {
+                for c in 0..=tt.len() - len {
+                    let want =
+                        (0..len).fold(f.zero(), |acc, u| f.add(&acc, &f.mul(&ta[u], &tt[c + u])));
+                    assert_eq!(
+                        eq_shifted_dot(&f, &a, &tau, c, len).unwrap(),
+                        want,
+                        "k = {k}, s = {s}, c = {c}, len = {len}"
+                    );
+                }
+            }
+            assert!(eq_shifted_dot(&f, &a, &tau, 0, ta.len() + 1).is_err());
+            assert!(eq_shifted_dot(&f, &a, &tau, tt.len(), 1).is_err());
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::driver::{
     LABEL_COMMIT_G0, LABEL_COMMIT_G1, LABEL_COMMIT_W, LABEL_FINAL_G0, LABEL_FINAL_G1,
     LABEL_FINAL_W, LABEL_G0, LABEL_G1, LABEL_H0, LABEL_H1, opening_label, slot,
 };
-use crate::eq::{eq_eval, eq_point, eq_table, msb_bits};
+use crate::eq::{eq_eval, eq_point, eq_shifted_dot, eq_table, msb_bits};
 use crate::error::{Error, Result, VerifyError, check_len, pow2};
 use crate::interp::Nodes;
 use crate::quotient::check_matrix;
@@ -373,8 +373,8 @@ pub fn mstar_eval_factorized_rows<const K: usize>(
 
 /// [`mstar_eval_factorized_rows`] with $\mathrm{eq}\_1$ as an [`EqSplit`]: the same value, without
 /// the $2^{\lceil \log \nu \rceil}$ table (8 GiB at secure100-l24-n8-a8). The entries below
-/// $n' + d$ are formed one by one, and each window of the last term is dotted with
-/// $\mathrm{eq}\_U$ through the split (`EqSplit::dot_window`).
+/// $n' + d$ are formed one by one, and each window of the last term is summed with
+/// $\mathrm{eq}\_U$ from the two points ([`eq_shifted_dot`](crate::eq_shifted_dot)).
 ///
 /// # Errors
 /// As [`mstar_eval_factorized_rows`].
@@ -507,22 +507,19 @@ fn mstar_eval_with<const K: usize>(
     }
     let t2 = f.mul(&eq_u[l.u], &inner);
     // The windows of eq1 for L = d, ..., 2d - 1, each dotted with eq_u, in parallel: from the
-    // table, or through the split with eq_u in the split's working form.
-    let entered = match eq1 {
-        Eq1::Table(_) => Vec::new(),
-        Eq1::Split(split) => split.enter_all(&eq_u[..mu + np]),
-    };
+    // table, or, with the split, by the carry recursion over the bits of the window
+    // (`eq_shifted_dot`, from the two points), which forms neither table.
     let t3 = (d..eq_l.len())
         .into_par_iter()
         .map(|l0| {
             let start = np + d + (l0 - d) * (mu + np);
             let window = match eq1 {
-                Eq1::Table(table) => lazy.dot_seq(0, &table[start..start + mu + np]),
-                Eq1::Split(split) => split.dot_window(f, start, &entered),
+                Eq1::Table(table) => Ok(lazy.dot_seq(0, &table[start..start + mu + np])),
+                Eq1::Split(split) => eq_shifted_dot(f, a_u, split.tau(), start, mu + np),
             };
-            f.mul(&eq_l[l0], &window)
+            window.map(|w| f.mul(&eq_l[l0], &w))
         })
-        .reduce(|| f.zero(), |x, y| f.add(&x, &y));
+        .try_reduce(|| f.zero(), |x, y| Ok(f.add(&x, &y)))?;
     Ok(f.add(&f.add(&t1a, &t1b), &f.add(&t2, &t3)))
 }
 

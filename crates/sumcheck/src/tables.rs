@@ -713,6 +713,9 @@ pub struct EqSplit<const K: usize> {
     lo: Vec<Ext<K>>,
     s: usize,
     mont: Option<Montgomery<K>>,
+    /// The point $\boldsymbol\tau$ itself, for sums over windows of the table
+    /// ([`eq_shifted_dot`](crate::eq_shifted_dot)).
+    tau: Vec<Ext<K>>,
 }
 
 impl<const K: usize> EqSplit<K> {
@@ -733,7 +736,13 @@ impl<const K: usize> EqSplit<K> {
             lo: eq_table(field, lo)?,
             s,
             mont,
+            tau: tau.to_vec(),
         })
+    }
+
+    /// The point $\boldsymbol\tau$ of the table.
+    pub(crate) fn tau(&self) -> &[Ext<K>] {
+        &self.tau
     }
 
     /// The number of entries, $2^{\lvert \boldsymbol\tau \rvert}$.
@@ -754,60 +763,6 @@ impl<const K: usize> EqSplit<K> {
             Some(m) => m.mul(hi, lo),
             None => field.mul(hi, lo),
         }
-    }
-
-    /// The canonical values `v` in the working representation of the split (Montgomery's form
-    /// where the modulus admits it, as `hi`), the form [`EqSplit::dot_window`] takes.
-    pub(crate) fn enter_all(&self, v: &[Ext<K>]) -> Vec<Ext<K>> {
-        match &self.mont {
-            Some(m) => v.par_iter().map(|x| m.enter(x)).collect(),
-            None => v.to_vec(),
-        }
-    }
-
-    /// $\sum\_{k \lt \lvert x \rvert} x\_k \, \mathrm{eq}\[\mathit{start} + k\]$, canonical, for `x`
-    /// in the working representation ([`EqSplit::enter_all`]) and a window inside the table: the
-    /// products of each run of entries with the same `hi` are summed against `lo` and reduced once
-    /// per [`Arith::wide_capacity`] products, and the run's sum is multiplied by its `hi` once.
-    /// Exact, so the field element of the termwise sum, without the table.
-    pub(crate) fn dot_window(&self, field: &Fqk<K>, start: usize, x: &[Ext<K>]) -> Ext<K> {
-        match &self.mont {
-            Some(m) => self.dot_window_with(m, field, start, x),
-            None => self.dot_window_with(field, field, start, x),
-        }
-    }
-
-    fn dot_window_with<A: Arith<K>>(
-        &self,
-        a: &A,
-        field: &Fqk<K>,
-        start: usize,
-        x: &[Ext<K>],
-    ) -> Ext<K> {
-        let mask = (1usize << self.s) - 1;
-        let cap = a.wide_capacity().max(1);
-        let mut total = field.zero();
-        let mut k = 0;
-        while k < x.len() {
-            let i = start + k;
-            let t0 = i & mask;
-            let run = (mask + 1 - t0).min(x.len() - k);
-            let mut inner = field.zero();
-            for (xs, ls) in x[k..k + run]
-                .chunks(cap)
-                .zip(self.lo[t0..t0 + run].chunks(cap))
-            {
-                let mut wide = [0u128; K];
-                for (p, q) in xs.iter().zip(ls) {
-                    a.mul_wide(&mut wide, p, q);
-                }
-                inner = field.add(&inner, &a.reduce_wide(&wide));
-            }
-            // phi(hi) times the canonical sum: the canonical product.
-            total = field.add(&total, &a.mul(&self.hi[i >> self.s], &inner));
-            k += run;
-        }
-        total
     }
 }
 
@@ -1512,59 +1467,6 @@ mod tests {
             assert_eq!(split.len(), whole.len(), "{len} coordinates");
             for (i, want) in whole.iter().enumerate() {
                 assert_eq!(split.at(&f, i), *want, "{len} coordinates, entry {i}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_windows_of_the_split_are_those_of_the_table() {
-        // Dot products of windows of eq(tau, .) with random vectors through the split
-        // (`dot_window`: each run of one `hi` against `lo`) and termwise from the whole table, in
-        // Montgomery's form and in the canonical one (a split built without it), for windows that
-        // start and end inside runs, cover whole runs, are empty, and cover the whole table.
-        let q = 134217757u64; // toy-n4
-        let f = Fqk::<4>::new(q).unwrap();
-        let mut state = 54u64;
-        for len in [0usize, 1, 2, 5, 8, 9] {
-            let mut ext = || Ext::<4>(core::array::from_fn(|_| next(&mut state) % q));
-            let tau: Vec<Ext<4>> = (0..len).map(|_| ext()).collect();
-            let whole = eq_table(&f, &tau).unwrap();
-            let mont = EqSplit::new(&f, &tau).unwrap();
-            assert!(
-                mont.mont.is_some(),
-                "the toy modulus admits Montgomery's form"
-            );
-            let s = len / 2;
-            let canonical = EqSplit {
-                hi: eq_table(&f, &tau[..len - s]).unwrap(),
-                lo: eq_table(&f, &tau[len - s..]).unwrap(),
-                s,
-                mont: None,
-            };
-            let size = whole.len();
-            let late = 3.min(size - 1);
-            let windows = [
-                (0, size),
-                (0, 1),
-                (size - 1, 1),
-                (1, size - 1),
-                (size / 3, size / 2),
-                (late, (size - late).min(7)),
-                (size / 2, 0),
-            ];
-            for (start, width) in windows {
-                let x: Vec<Ext<4>> = (0..width).map(|_| ext()).collect();
-                let want = x
-                    .iter()
-                    .zip(&whole[start..start + width])
-                    .fold(f.zero(), |acc, (a, b)| f.add(&acc, &f.mul(a, b)));
-                for (name, split) in [("Montgomery", &mont), ("canonical", &canonical)] {
-                    assert_eq!(
-                        split.dot_window(&f, start, &split.enter_all(&x)),
-                        want,
-                        "{len} coordinates, {name}, window of {width} from {start}"
-                    );
-                }
             }
         }
     }
