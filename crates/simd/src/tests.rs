@@ -21,11 +21,12 @@ impl SplitMix {
 
 /// Every subset of the kernels.
 fn choices() -> Vec<Kernels> {
-    (0..8u8)
+    (0..16u8)
         .map(|m| Kernels {
             x8_avx512: m & 1 != 0,
             x4_avx512: m & 2 != 0,
             x4_avx2: m & 4 != 0,
+            keep_avx512: m & 8 != 0,
         })
         .collect()
 }
@@ -151,6 +152,46 @@ fn shake_in_pieces_is_shake() {
 }
 
 #[test]
+fn the_kept_words_are_the_portable_ones() {
+    // Random blocks, and blocks of all ones and all zeros, at moduli that keep from about half
+    // to all of the words (q = 2 to 2^64 - 1, with q's mask): every kernel choice against the
+    // portable selection, the kept words in order, their number and their bits.
+    let mut rng = SplitMix(6);
+    let moduli = [
+        2u64,
+        3,
+        (1 << 40) + 1,
+        10_916_536_653_611_741,
+        93_266_870_910_952_069,
+        18_211_211_930_825_437,
+        (1 << 63) + 25,
+        u64::MAX,
+    ];
+    for q in moduli {
+        let mask = u64::MAX >> (q - 1).leading_zeros();
+        for trial in 0..200 {
+            let block: [u8; 168] = match trial {
+                0 => [0xFF; 168],
+                1 => [0; 168],
+                _ => core::array::from_fn(|_| rng.next() as u8),
+            };
+            let mut want = [0u64; 24];
+            let (count, bits) = keep_below_with(Kernels::PORTABLE, &block, mask, q, &mut want);
+            for choice in choices().into_iter().chain([kernels()]) {
+                let mut got = [0u64; 24];
+                let (c, b) = keep_below_with(choice, &block, mask, q, &mut got);
+                assert_eq!((c, b), (count, bits), "q = {q}, trial {trial}, {choice:?}");
+                assert_eq!(
+                    got[..c],
+                    want[..count],
+                    "q = {q}, trial {trial}, {choice:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[should_panic(expected = "differ in length")]
 fn messages_of_different_lengths_are_refused() {
     let _ = Shake128Lanes::new(&[b"ab".as_slice(), b"abc".as_slice()]);
@@ -170,6 +211,7 @@ fn timings() {
         x8_avx512,
         x4_avx512,
         x4_avx2,
+        keep_avx512: false,
     };
     let best_of = |f: &mut dyn FnMut(&mut [u64; 25])| {
         let mut state = states[0];

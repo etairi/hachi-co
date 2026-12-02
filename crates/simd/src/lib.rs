@@ -13,6 +13,8 @@
 //!   transcript and the streams of the PRG.
 //! - [`Shake128Lanes`]: SHAKE128 of several messages of the same length in lockstep, for the
 //!   public matrices, whose entries each read their own stream.
+//! - [`keep_below`]: the words of a SHAKE128 block that a rejection sampler keeps, in order, with
+//!   AVX-512F eight at a time and compressed, one by one otherwise.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -22,6 +24,8 @@
 mod keccak_lanes;
 #[cfg(target_arch = "x86_64")]
 mod keccak_x86;
+#[cfg(target_arch = "x86_64")]
+mod select_x86;
 mod shake;
 
 pub use shake::{Shake128, Shake128Lanes, Shake128Reader};
@@ -66,6 +70,8 @@ pub struct Kernels {
     pub x4_avx512: bool,
     /// Four states at once with AVX2.
     pub x4_avx2: bool,
+    /// The kept words of a block ([`keep_below`]) with AVX-512F.
+    pub keep_avx512: bool,
 }
 
 impl Kernels {
@@ -74,6 +80,7 @@ impl Kernels {
         x8_avx512: false,
         x4_avx512: false,
         x4_avx2: false,
+        keep_avx512: false,
     };
 }
 
@@ -102,6 +109,7 @@ fn detected() -> Kernels {
         x8_avx512: avx512f,
         x4_avx512: avx512f && std::is_x86_feature_detected!("avx512vl"),
         x4_avx2: std::is_x86_feature_detected!("avx2"),
+        keep_avx512: avx512f,
     }
 }
 
@@ -196,7 +204,47 @@ fn kernels_present(wanted: Kernels) -> Kernels {
         x8_avx512: wanted.x8_avx512 && have.x8_avx512,
         x4_avx512: wanted.x4_avx512 && have.x4_avx512,
         x4_avx2: wanted.x4_avx2 && have.x4_avx2,
+        keep_avx512: wanted.keep_avx512 && have.keep_avx512,
     }
+}
+
+/// The words of a SHAKE128 block (168 bytes, 21 little-endian 64-bit words) that a rejection
+/// sampler keeps, in order: each word ANDed with `mask` and kept if below `q`. The kept words are
+/// written to the start of `out` (the words after them are unspecified), and their number and
+/// their bits (bit $j$ for word $j$) are returned. With the AVX-512F kernel of [`kernels`] the
+/// words are compared eight at a time and compressed, otherwise one by one: the same output.
+#[inline]
+pub fn keep_below(block: &[u8; 168], mask: u64, q: u64, out: &mut [u64; 24]) -> (usize, u32) {
+    keep_below_with(kernels(), block, mask, q, out)
+}
+
+/// [`keep_below`] with the given kernels, those the processor has among them (for the tests).
+#[inline]
+pub fn keep_below_with(
+    use_kernels: Kernels,
+    block: &[u8; 168],
+    mask: u64,
+    q: u64,
+    out: &mut [u64; 24],
+) -> (usize, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if use_kernels.keep_avx512 && kernels().keep_avx512 {
+        // SAFETY: the processor has AVX-512F (`kernels`), and the kernel reads only the block and
+        // writes only `out`.
+        return unsafe { select_x86::keep_below_avx512(block, mask, q, out) };
+    }
+    let _ = use_kernels;
+    let mut count = 0;
+    let mut bits = 0u32;
+    for (j, word) in block.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*word) & mask;
+        if w < q {
+            out[count] = w;
+            count += 1;
+            bits |= 1 << j;
+        }
+    }
+    (count, bits)
 }
 
 #[cfg(test)]

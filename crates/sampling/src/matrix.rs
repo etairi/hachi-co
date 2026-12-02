@@ -50,6 +50,22 @@ pub fn expand_entries(
     d: usize,
     q: u64,
 ) -> Result<Vec<Vec<u64>>> {
+    let select = hachi_co_simd::kernels().keep_avx512;
+    expand_entries_with(seed, domain, first, count, d, q, select)
+}
+
+/// [`expand_entries`], reading each block word by word, or, with `select`, through
+/// [`hachi_co_simd::keep_below`] (`take_kept`): the same entries either way, so the tests check
+/// both on any processor.
+fn expand_entries_with(
+    seed: &[u8; 32],
+    domain: &[u8],
+    first: u64,
+    count: usize,
+    d: usize,
+    q: u64,
+    select: bool,
+) -> Result<Vec<Vec<u64>>> {
     match q {
         0 => return Err(Error::EmptyRange),
         // `uniform_below(1)` is 0 and reads nothing.
@@ -72,6 +88,10 @@ pub fn expand_entries(
         while entries.iter().any(|e| e.len() < d) {
             streams.squeeze(&mut blocks);
             for ((entry, failed), block) in entries.iter_mut().zip(&mut tries).zip(&blocks) {
+                if select {
+                    take_kept(entry, failed, block, mask, q, d)?;
+                    continue;
+                }
                 for word in block.as_chunks::<8>().0 {
                     if entry.len() == d {
                         break;
@@ -93,6 +113,46 @@ pub fn expand_entries(
         start += lanes;
     }
     Ok(out)
+}
+
+/// One block of an entry's stream, as the word-by-word loop of [`expand_entries`] reads it, from
+/// the kept words of [`hachi_co_simd::keep_below`] (the AVX-512F kernel): the first kept words up to
+/// the entry's $d$ residues, the words passed over before the first kept one added to the run of
+/// failed tries (the error if it reaches [`MAX_TRIES`], the only place a run can, as a block has
+/// 21 words), and the run after the last kept word carried to the next block.
+fn take_kept(
+    entry: &mut Vec<u64>,
+    failed: &mut u32,
+    block: &[u8; Shake128Lanes::RATE],
+    mask: u64,
+    q: u64,
+    d: usize,
+) -> Result<()> {
+    const WORDS: u32 = (Shake128Lanes::RATE / 8) as u32;
+    let want = d - entry.len();
+    if want == 0 {
+        return Ok(());
+    }
+    let mut kept = [0u64; 24];
+    let (count, bits) = hachi_co_simd::keep_below(block, mask, q, &mut kept);
+    if bits == 0 {
+        *failed += WORDS;
+        if *failed >= MAX_TRIES {
+            return Err(Error::RejectionLimit(MAX_TRIES));
+        }
+        return Ok(());
+    }
+    if *failed + bits.trailing_zeros() >= MAX_TRIES {
+        return Err(Error::RejectionLimit(MAX_TRIES));
+    }
+    if count <= want {
+        entry.extend_from_slice(&kept[..count]);
+        // The words after the last kept one (bit 31 - lz): WORDS - 1 - (31 - lz) of them.
+        *failed = bits.leading_zeros() - (32 - WORDS);
+    } else {
+        entry.extend_from_slice(&kept[..want]);
+    }
+    Ok(())
 }
 
 /// The columns `columns` of the matrix of [`expand`]: entry $(i, j)$ for $j$ in the range, at
@@ -163,4 +223,38 @@ pub fn expand(
     (0..rows as u64)
         .map(|i| expand_entries(seed, domain, i * cols64, cols, d, q))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_words_are_the_words_read_one_by_one() {
+        // Both readings of the blocks on the same streams: groups of eight and partial groups,
+        // residues across blocks, moduli that keep about half (2^40 + 1, 2^63 + 25) to nearly all
+        // of the words, q = 2, and entries that complete inside a block.
+        let moduli = [
+            2u64,
+            3,
+            (1 << 40) + 1,
+            93_266_870_910_952_069,
+            (1 << 63) + 25,
+            u64::MAX,
+        ];
+        for q in moduli {
+            for d in [0usize, 1, 7, 21, 22, 256] {
+                for (first, count) in [(0u64, 1usize), (5, 8), (100, 19)] {
+                    let by_word =
+                        expand_entries_with(&[3; 32], b"select", first, count, d, q, false);
+                    let selected =
+                        expand_entries_with(&[3; 32], b"select", first, count, d, q, true);
+                    assert_eq!(
+                        selected, by_word,
+                        "q = {q}, d = {d}, {count} entries from {first}"
+                    );
+                }
+            }
+        }
+    }
 }
