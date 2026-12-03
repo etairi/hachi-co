@@ -1,9 +1,10 @@
 //! The arithmetic of the provers' inner loops: [`Arith`] abstracts $\mathbb F\_{q^k}$ in a working
-//! representation, with two implementations, the canonical one of [`Fqk`] and a Montgomery form
-//! ([`Montgomery`]) with lazy reduction, which avoids the 128-bit divisions of the canonical
+//! representation, with the canonical implementation of [`Fqk`], a Montgomery form
+//! ([`Montgomery`]) with lazy reduction, and the latter with a lazy representation for chains of
+//! products ([`LazyMontgomery`]). The Montgomery form avoids the 128-bit divisions of the canonical
 //! product (Hachi-Co's sumcheck rounds are 4 to 5 times faster with it at the moduli of the
 //! development presets, `crates/sumcheck/tests/scaling.rs`; Hachi's node products use it too).
-//! Both give exactly the same field elements; the provers' tables stay canonical and only the
+//! All give exactly the same field elements; the provers' tables stay canonical and only the
 //! sums of a round are formed in the working representation.
 
 use crate::fqk::{Ext, Fqk};
@@ -44,6 +45,42 @@ pub trait Arith<const K: usize> {
 
     /// The products that a `wide` may hold between two reductions.
     fn wide_capacity(&self) -> usize;
+
+    // The lazy representation, for chains of products: an element of the working representation
+    // with coordinates in [0, 2q), congruent to its canonical ones modulo q. The operations below
+    // take and give it, and [`Arith::settle`] makes it canonical; canonical elements are lazy
+    // ones. Only [`LazyMontgomery`] has the representation: the defaults, for the others, are
+    // the canonical operations, so that a chain written with them is exact in every arithmetic.
+
+    /// [`Arith::mul`] on the lazy representation.
+    #[inline(always)]
+    fn mul_lazy(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        self.mul(x, y)
+    }
+
+    /// [`Arith::scale_out`] of a lazy `x` by a canonical `c`, lazy.
+    #[inline(always)]
+    fn scale_out_lazy(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        self.scale_out(x, c)
+    }
+
+    /// [`Arith::sub`] on the lazy representation.
+    #[inline(always)]
+    fn sub_lazy(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        self.sub(x, y)
+    }
+
+    /// [`Arith::sub_base`] of a canonical `c` from a lazy `x`, lazy.
+    #[inline(always)]
+    fn sub_base_lazy(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        self.sub_base(x, c)
+    }
+
+    /// The canonical element of a lazy one.
+    #[inline(always)]
+    fn settle(&self, x: &Ext<K>) -> Ext<K> {
+        *x
+    }
 }
 
 impl<const K: usize> Arith<K> for Fqk<K> {
@@ -109,7 +146,14 @@ impl<const K: usize> Arith<K> for Fqk<K> {
 /// $(K - 2) q^2$ minus it, and each coordinate is reduced once by Montgomery's REDC, which maps
 /// $T \lt q 2^{64}$ to $T R^{-1} \bmod q$: the bound above keeps $T \lt (3K - 3) q^2 \lt q 2^{64}$.
 /// With $\phi(x) = xR$ and $\phi(y) = yR$ the result is $xyR = \phi(xy)$; with a canonical $y$ it
-/// is $xy$.
+/// is $xy$. The products $x\_a y\_b$ and $x\_b y\_a$ go to the same coordinates with the same sign,
+/// so their sum is formed by Karatsuba's identity, from $K(K + 1)/2$ products in all.
+///
+/// **Lazy form** ([`Arith::mul_lazy`]), when $4 \max(3K - 3, 1) \cdot q \lt 2^{64}$ (all
+/// $q \lt 2^{57.6}$, and $q \lt 2^{58.8}$ at $K = 4$): with operands below $2q$ the products are
+/// below $4q^2$, the offset becomes $4(K - 2) q^2$ and $T \lt 4(3K - 3) q^2 \lt q 2^{64}$, and
+/// REDC without its final subtraction gives $(T + mq)/2^{64} \lt 2q$, congruent to the reduced
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Montgomery<const K: usize> {
     q: u64,
@@ -119,6 +163,9 @@ pub struct Montgomery<const K: usize> {
     r2: u64,
     /// $(K - 2) q^2$ (zero for $K \le 2$), the offset of the negative terms.
     offset: u128,
+    /// Whether the lazy form is admissible, and its offset $4(K - 2) q^2$.
+    lazy: bool,
+    lazy_offset: u128,
 }
 
 impl<const K: usize> Montgomery<K> {
@@ -141,22 +188,32 @@ impl<const K: usize> Montgomery<K> {
         let r = ((1u128 << 64) % u128::from(q)) as u64;
         let r2 = (u128::from(r) * u128::from(r) % u128::from(q)) as u64;
         let negatives = K.saturating_sub(2) as u128;
+        let offset = negatives * u128::from(q) * u128::from(q);
         Some(Self {
             q,
             q_neg_inv: inv.wrapping_neg(),
             r2,
-            offset: negatives * u128::from(q) * u128::from(q),
+            offset,
+            lazy: 4 * units * u128::from(q) < 1u128 << 64,
+            lazy_offset: 4 * offset,
         })
     }
 
     /// REDC: $T R^{-1} \bmod q$ for $T \lt q 2^{64}$.
     #[inline(always)]
     fn redc(&self, t: u128) -> u64 {
+        let r = self.redc_lazy(t);
+        if r >= self.q { r - self.q } else { r }
+    }
+
+    /// REDC without its final subtraction: $(T + mq)/2^{64} \lt 2q$, congruent to
+    /// $T R^{-1}$ modulo $q$, for $T \lt q 2^{64}$.
+    #[inline(always)]
+    fn redc_lazy(&self, t: u128) -> u64 {
         let m = (t as u64).wrapping_mul(self.q_neg_inv);
         // t + m q < q 2^64 + 2^64 q <= 2^128 as q < 2^63, and it is divisible by 2^64.
         let s = t + u128::from(m) * u128::from(self.q);
-        let r = (s >> 64) as u64;
-        if r >= self.q { r - self.q } else { r }
+        (s >> 64) as u64
     }
 
     #[inline(always)]
@@ -168,30 +225,56 @@ impl<const K: usize> Montgomery<K> {
     /// type's documentation), so that REDC of each gives [`Arith::mul`].
     #[inline(always)]
     fn sums(&self, x: &Ext<K>, y: &Ext<K>) -> [u128; K] {
+        Self::sums_from(self.offset, x, y)
+    }
+
+    /// The coordinates of the product of `x` and `y` plus `offset`, which must cover their
+    /// negative parts. Each coordinate is one sum that starts at the offset and takes the
+    /// negative terms off as they come, so that no partial sum goes below zero. The diagonal
+    /// products are $d\_a = x\_a y\_a$, and the cross terms of $a \lt b$, which go where $x\_a y\_b$
+    /// goes, are $x\_a y\_b + x\_b y\_a = (x\_a + x\_b)(y\_a + y\_b) - d\_a - d\_b$ (no `u64` sum
+    /// overflows as $q \lt 2^{63}$): the same integers as the products one by one.
+    #[inline(always)]
+    fn sums_from(offset: u128, x: &Ext<K>, y: &Ext<K>) -> [u128; K] {
         let (x, y) = (&x.0, &y.0);
-        let mut pos = [0u128; K];
-        let mut neg = [0u128; K];
+        let mut acc = [offset; K];
+        let d: [u128; K] = core::array::from_fn(|a| u128::from(x[a]) * u128::from(y[a]));
+        // e_a e_a = e_{2a} + e_0 with e_0 = 2.
+        acc[0] += d[0];
+        for (a, &da) in d.iter().enumerate().skip(1) {
+            acc[0] += 2 * da;
+            Self::place(&mut acc, 2 * a, da);
+        }
+        // e_a e_b = e_{a+b} + e_{b-a}, and e_0 e_b = e_b.
         for a in 0..K {
-            for b in 0..K {
-                let p = u128::from(x[a]) * u128::from(y[b]);
-                if a == 0 || b == 0 {
-                    pos[a + b] += p;
-                    continue;
-                }
-                let s = a + b;
-                if s < K {
-                    pos[s] += p;
-                } else if s > K {
-                    neg[2 * K - s] += p;
-                }
-                if a == b {
-                    pos[0] += 2 * p;
+            for b in a + 1..K {
+                let cross = u128::from(x[a] + x[b]) * u128::from(y[a] + y[b]) - d[a] - d[b];
+                if a == 0 {
+                    acc[b] += cross;
                 } else {
-                    pos[a.abs_diff(b)] += p;
+                    Self::place(&mut acc, a + b, cross);
+                    acc[b - a] += cross;
                 }
             }
         }
-        core::array::from_fn(|m| pos[m] + (self.offset - neg[m]))
+        acc
+    }
+
+    /// This form with the lazy representation, if the modulus admits it
+    /// ($4 \max(3K - 3, 1) \cdot q \lt 2^{64}$).
+    pub fn lazy(&self) -> Option<LazyMontgomery<K>> {
+        self.lazy.then_some(LazyMontgomery(*self))
+    }
+
+    /// Adds `p` times $e\_s$ for $1 \le s \lt 2K$: to coordinate $s$ below $K$, nothing at $K$
+    /// ($e\_K = 0$), and minus `p` to coordinate $2K - s$ above ($e\_s = -e\_{2K-s}$).
+    #[inline(always)]
+    fn place(acc: &mut [u128; K], s: usize, p: u128) {
+        if s < K {
+            acc[s] += p;
+        } else if s > K {
+            acc[2 * K - s] -= p;
+        }
     }
 }
 
@@ -267,6 +350,109 @@ impl<const K: usize> Arith<K> for Montgomery<K> {
         usize::try_from(bound / (units * q * q))
             .unwrap_or(usize::MAX)
             .max(1)
+    }
+}
+
+/// [`Montgomery`] with the lazy representation ([`Arith::mul_lazy`]), for the moduli that admit it
+/// ($4 \max(3K - 3, 1) \cdot q \lt 2^{64}$, [`Montgomery::lazy`]): the same working
+/// representation and operations, and the lazy ones of [`Montgomery`]'s documentation. A type
+/// apart, so that a loop of lazy operations has no test of the modulus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LazyMontgomery<const K: usize>(Montgomery<K>);
+
+impl<const K: usize> Arith<K> for LazyMontgomery<K> {
+    #[inline(always)]
+    fn enter(&self, x: &Ext<K>) -> Ext<K> {
+        self.0.enter(x)
+    }
+
+    #[inline(always)]
+    fn enter_base(&self, c: u64) -> u64 {
+        self.0.enter_base(c)
+    }
+
+    #[inline(always)]
+    fn leave(&self, x: &Ext<K>) -> Ext<K> {
+        self.0.leave(x)
+    }
+
+    #[inline(always)]
+    fn mul(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        self.0.mul(x, y)
+    }
+
+    #[inline(always)]
+    fn scale_out(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        self.0.scale_out(x, c)
+    }
+
+    #[inline(always)]
+    fn add(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        self.0.add(x, y)
+    }
+
+    #[inline(always)]
+    fn sub(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        self.0.sub(x, y)
+    }
+
+    #[inline(always)]
+    fn sub_base(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        self.0.sub_base(x, c)
+    }
+
+    #[inline(always)]
+    fn mul_wide(&self, wide: &mut [u128; K], x: &Ext<K>, y: &Ext<K>) {
+        self.0.mul_wide(wide, x, y);
+    }
+
+    #[inline(always)]
+    fn reduce_wide(&self, wide: &[u128; K]) -> Ext<K> {
+        self.0.reduce_wide(wide)
+    }
+
+    fn wide_capacity(&self) -> usize {
+        self.0.wide_capacity()
+    }
+
+    /// The lazy form of [`Montgomery`]'s documentation.
+    #[inline(always)]
+    fn mul_lazy(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        let sums = Montgomery::<K>::sums_from(self.0.lazy_offset, x, y);
+        Ext(core::array::from_fn(|m| self.0.redc_lazy(sums[m])))
+    }
+
+    /// $v c \lt 2q^2 \lt q 2^{64}$, so REDC without its final subtraction is below $2q$.
+    #[inline(always)]
+    fn scale_out_lazy(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        let c = u128::from(self.0.reduce(c));
+        Ext(x.0.map(|v| self.0.redc_lazy(u128::from(v) * c)))
+    }
+
+    #[inline(always)]
+    fn sub_lazy(&self, x: &Ext<K>, y: &Ext<K>) -> Ext<K> {
+        let two_q = 2 * self.0.q;
+        Ext(core::array::from_fn(|m| {
+            let (a, b) = (x.0[m], y.0[m]);
+            if a >= b { a - b } else { a + (two_q - b) }
+        }))
+    }
+
+    #[inline(always)]
+    fn sub_base_lazy(&self, x: &Ext<K>, c: u64) -> Ext<K> {
+        let mut out = *x;
+        let a = out.0[0];
+        out.0[0] = if a >= c {
+            a - c
+        } else {
+            a + (2 * self.0.q - c)
+        };
+        out
+    }
+
+    #[inline(always)]
+    fn settle(&self, x: &Ext<K>) -> Ext<K> {
+        Ext(x.0.map(|v| if v >= self.0.q { v - self.0.q } else { v }))
     }
 }
 
@@ -420,5 +606,91 @@ mod tests {
         against_fqk::<2>();
         against_fqk::<4>();
         against_fqk::<8>();
+    }
+
+    /// The lazy operations on operands below 2q (each coordinate its canonical value or that plus
+    /// q, all of them lifted every fourth time, with the boundary values 0, 1, q - 1, (q - 1)/2,
+    /// so 2q - 1 too) against the canonical ones: lazy results, below 2q, that settle to them,
+    /// also along a chain of products. At the toy and secure moduli and at the largest prime of
+    /// the lazy form; the largest of Montgomery's has none. The defaults of [`Montgomery`] and
+    /// [`Fqk`] are their canonical operations.
+    fn lazy_against_canonical<const K: usize>() {
+        let units = (3 * K as u128 - 3).max(1);
+        let below = |bound: u128| prime_below(u64::try_from(bound.min(1 << 63)).unwrap());
+        let (lazy_largest, largest) = (below((1 << 64) / (4 * units)), below((1 << 64) / units));
+        let mut rng = SplitMix(400 + K as u64);
+        for q in [
+            8388637u64,
+            15395032342003157,
+            18211211930825437,
+            lazy_largest,
+            largest,
+        ] {
+            let f = Fqk::<K>::new(q).unwrap();
+            let mt = Montgomery::<K>::new(q).unwrap();
+            let lm = mt.lazy();
+            assert_eq!(lm.is_some(), 4 * units * u128::from(q) < 1 << 64, "q = {q}");
+            let special = [0, 1, q - 1, (q - 1) / 2];
+            let sample = |rng: &mut SplitMix, i: usize| -> Ext<K> {
+                Ext(core::array::from_fn(|c| {
+                    if i.is_multiple_of(3) {
+                        special[(i / 3 + c) % special.len()]
+                    } else {
+                        rng.next() % q
+                    }
+                }))
+            };
+            let lift = |rng: &mut SplitMix, x: &Ext<K>, i: usize| -> Ext<K> {
+                Ext(x.0.map(|v| {
+                    if i.is_multiple_of(4) || rng.next() & 1 == 1 {
+                        v + q
+                    } else {
+                        v
+                    }
+                }))
+            };
+            let below_top = |z: &Ext<K>| z.0.iter().all(|&v| v < 2 * q);
+            let mut chain = (mt.enter(&f.one()), mt.enter(&f.one()));
+            for i in 0..600 {
+                let (x, y) = (sample(&mut rng, i), sample(&mut rng, i + 1));
+                let c = special[i % special.len()];
+                // Without the lazy representation, the lazy operations are the canonical ones.
+                assert_eq!(Arith::mul_lazy(&f, &x, &y), f.mul(&x, &y));
+                assert_eq!(Arith::scale_out_lazy(&f, &x, c), f.scale(&x, c));
+                assert_eq!(Arith::sub_lazy(&f, &x, &y), f.sub(&x, &y));
+                assert_eq!(Arith::settle(&f, &x), x);
+                assert_eq!(Arith::mul_lazy(&mt, &x, &y), mt.mul(&x, &y));
+                assert_eq!(Arith::sub_base_lazy(&mt, &x, c), mt.sub_base(&x, c));
+                assert_eq!(Arith::settle(&mt, &x), x);
+                let Some(lm) = lm else { continue };
+                assert_eq!(lm.mul(&x, &y), mt.mul(&x, &y), "q = {q}");
+                let (xl, yl) = (lift(&mut rng, &x, i), lift(&mut rng, &y, i));
+                assert_eq!(lm.settle(&xl), x, "q = {q}");
+                for (lazy_value, canonical, what) in [
+                    (lm.mul_lazy(&xl, &yl), mt.mul(&x, &y), "product"),
+                    (lm.scale_out_lazy(&xl, c), mt.scale_out(&x, c), "scale"),
+                    (lm.sub_lazy(&xl, &yl), mt.sub(&x, &y), "difference"),
+                    (
+                        lm.sub_base_lazy(&xl, c),
+                        mt.sub_base(&x, c),
+                        "base difference",
+                    ),
+                ] {
+                    assert!(below_top(&lazy_value), "{what}, q = {q}");
+                    assert_eq!(lm.settle(&lazy_value), canonical, "{what}, q = {q}");
+                }
+                chain = (lm.mul_lazy(&chain.0, &xl), mt.mul(&chain.1, &x));
+                assert!(below_top(&chain.0), "chain, q = {q}");
+                assert_eq!(lm.settle(&chain.0), chain.1, "chain, q = {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_operations_settle_to_the_canonical_ones() {
+        lazy_against_canonical::<1>();
+        lazy_against_canonical::<2>();
+        lazy_against_canonical::<4>();
+        lazy_against_canonical::<8>();
     }
 }

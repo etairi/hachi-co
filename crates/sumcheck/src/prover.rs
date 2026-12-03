@@ -258,7 +258,7 @@ impl<const K: usize> PlaneValues<K> {
         let mut values = vec![field.zero(); (2 * reach as usize + 1) * width];
         // The range product in the working representation, as the rounds form it
         // ([`RangePairs::eval`]): the same element as the canonical product entered.
-        let factors = RangePairs::new(arith, zq, range.squares());
+        let factors = RangePairs::new(arith, field, range.squares());
         // Row X + reach: the X of residue index X + 2 reach.
         values
             .par_chunks_mut(width)
@@ -894,8 +894,12 @@ impl<const K: usize> PartyProver<K> {
     pub fn round_values(&self) -> Result<RoundValues<K>> {
         let (run, r) = self.running("round_values")?;
         let f = &self.field;
+        // The lazy representation where the modulus admits it (the range products' chains).
         let (mut f0, mut f1) = match &self.mont {
-            Some(mont) => self.dispatch(mont, run, r),
+            Some(mont) => match mont.lazy() {
+                Some(lazy) => self.dispatch(&lazy, run, r),
+                None => self.dispatch(mont, run, r),
+            },
             None => self.dispatch(f, run, r),
         };
         // The kernel takes the eq factor of the round's variable out of F_0 and leaves it at one
@@ -1021,7 +1025,7 @@ impl<const K: usize> PartyProver<K> {
         let f = &self.field;
         let zero = f.zero(); // phi(0) = 0 in every representation
         let one = arith.enter(&f.one());
-        let factors = RangePairs::new(arith, f.zq(), self.range.squares());
+        let factors = RangePairs::new(arith, f, self.range.squares());
         let h = len / 2;
         // F_0 without the eq factor of the round's variable, of one degree less: one node fewer.
         let (n0, n1) = (self.direct0 - 1, self.direct1);
@@ -1080,7 +1084,6 @@ impl<const K: usize> PartyProver<K> {
                                 x,
                                 h,
                                 e,
-                                &zero,
                             );
                         }
                     }
@@ -1156,7 +1159,7 @@ impl<const K: usize> PartyProver<K> {
                         self.accumulate_small(arith, small, range, &mut acc, m, a, b, &e_hi, &de);
                     } else {
                         self.accumulate_pair(
-                            arith, &factors, range, &mut acc, None, &w_at, m, x, h, &e_hi, &de,
+                            arith, &factors, range, &mut acc, None, &w_at, m, x, h, &e_hi,
                         );
                     }
                     acc
@@ -1191,13 +1194,14 @@ impl<const K: usize> PartyProver<K> {
 
     /// Adds the contribution of the point pair $(x, x + h)$ at the nodes $1, 2, \dots$: the values
     /// at node $t + 1$ are those at node $t$ plus the difference of the pair. The factor
-    /// $\widetilde{eq}\_L$ is given in the working representation, at node 1 (`e_hi`) with its
-    /// increment `de`; with `range` false the range product is left out.
+    /// $\widetilde{eq}\_L$ is given in the working representation (`e`), the same at every node;
+    /// with `range` false the range product is left out.
     ///
     /// The range product takes $u = W^2$ along the nodes by its increments,
-    /// $(W + \Delta W)^2 = u + 2 W \Delta W + \Delta W^2$, and its factors two at a time
-    /// ([`RangePairs`]). With `sums` (a round over $U$, where $\widetilde{eq}\_L$ is the same at
-    /// every node) the terms $\widetilde{eq}\_L W$ go into the row's sums of $\widetilde{eq}\_L W$ at
+    /// $(W + \Delta W)^2 = u + 2 W \Delta W + \Delta W^2$, and $\widetilde{eq}\_L W$ by the increment
+    /// $\widetilde{eq}\_L \Delta W$, so that the term $\widetilde{eq}\_L W \prod\_c (W^2 - c^2)$ of a
+    /// node is one product of the factors ([`RangePairs::product`]) by it. With `sums` (a round
+    /// over $U$) the terms $\widetilde{eq}\_L W$ go into the row's sums of $\widetilde{eq}\_L W$ at
     /// node 1 and of $\widetilde{eq}\_L \Delta W$, which the caller spreads over the nodes; otherwise
     /// into the accumulators node by node. Exact: the same sums as node by node.
     #[allow(clippy::too_many_arguments)]
@@ -1205,7 +1209,7 @@ impl<const K: usize> PartyProver<K> {
     fn accumulate_pair<A: Arith<K>, W: Fn(usize) -> Ext<K>>(
         &self,
         arith: &A,
-        factors: &RangePairs,
+        factors: &RangePairs<K>,
         range: bool,
         acc: &mut Accumulators<K>,
         sums: Option<&mut [Ext<K>; 2]>,
@@ -1213,8 +1217,7 @@ impl<const K: usize> PartyProver<K> {
         (m_lo, m_hi): (Ext<K>, Ext<K>),
         x: usize,
         h: usize,
-        e_hi: &Ext<K>,
-        de: &Ext<K>,
+        e: &Ext<K>,
     ) {
         let f = &self.field;
         let (w_lo, w_hi) = (w_at(x), w_at(x + h));
@@ -1223,6 +1226,7 @@ impl<const K: usize> PartyProver<K> {
             arith.enter(&f.sub(&m_hi, &m_lo)),
         );
         let w = arith.enter(&w_hi);
+        let (ew, edw) = (arith.mul(e, &w), arith.mul(e, &dw));
         let (n0, n1) = (acc.rp.len(), acc.m.len());
         if range {
             let dw2 = arith.mul(&dw, &dw);
@@ -1230,26 +1234,24 @@ impl<const K: usize> PartyProver<K> {
             let mut u = arith.mul(&w, &w);
             let mut du = arith.add(&arith.add(&wdw, &wdw), &dw2);
             let ddu = arith.add(&dw2, &dw2);
-            let (mut wt, mut et) = (w, *e_hi);
+            let mut ewt = ew;
             for wide in acc.rp_wide.iter_mut().take(n0) {
-                arith.mul_wide(wide, &et, &factors.eval(arith, &u, &wt));
+                arith.mul_wide(wide, &factors.product(arith, &u), &ewt);
                 u = arith.add(&u, &du);
                 du = arith.add(&du, &ddu);
-                wt = arith.add(&wt, &dw);
-                et = arith.add(&et, de);
+                ewt = arith.add(&ewt, &edw);
             }
         }
         match sums {
             Some([at_one, step]) => {
-                *at_one = arith.add(at_one, &arith.mul(e_hi, &w));
-                *step = arith.add(step, &arith.mul(e_hi, &dw));
+                *at_one = arith.add(at_one, &ew);
+                *step = arith.add(step, &edw);
             }
             None => {
-                let (mut wt, mut et) = (w, *e_hi);
+                let mut wt = w;
                 for wide in acc.w_wide.iter_mut().take(n0) {
-                    arith.mul_wide(wide, &et, &wt);
+                    arith.mul_wide(wide, e, &wt);
                     wt = arith.add(&wt, &dw);
-                    et = arith.add(&et, de);
                 }
             }
         }
@@ -1484,16 +1486,19 @@ fn base_ext<const K: usize>(c: u64) -> Ext<K> {
 /// the working representation: $(u - a)(u - b) = u^2 - (a + b) u + ab$ with the constants $a + b$
 /// and $-ab$, and a last factor $u - c^2$ when their number is odd. [`RangePairs::eval`] is
 /// [`range_eval`] with one product by a constant in place of one product of two in every pair.
-struct RangePairs {
+struct RangePairs<const K: usize> {
     /// $\phi(a + b)$ and $\phi(-ab)$ of each pair.
     pairs: Vec<(u64, u64)>,
     /// $\phi(c^2)$ of the last factor, if their number is odd.
     single: Option<u64>,
+    /// $\phi(1)$, the product of no factors.
+    one: Ext<K>,
 }
 
-impl RangePairs {
+impl<const K: usize> RangePairs<K> {
     /// The pairs of the canonical `squares` $c^2$, in order.
-    fn new<const K: usize, A: Arith<K>>(arith: &A, zq: &Zq, squares: &[u64]) -> Self {
+    fn new<A: Arith<K>>(arith: &A, field: &Fqk<K>, squares: &[u64]) -> Self {
+        let zq = field.zq();
         let (chunks, rest) = squares.as_chunks::<2>();
         let pairs = chunks
             .iter()
@@ -1505,26 +1510,53 @@ impl RangePairs {
             })
             .collect();
         let single = rest.first().map(|c| arith.enter_base(*c));
-        Self { pairs, single }
+        Self {
+            pairs,
+            single,
+            one: arith.enter(&field.one()),
+        }
+    }
+
+    /// $\prod\_c (u - c^2)$ for $u = w^2$, both in the working representation, canonical. The
+    /// factors are formed and multiplied with the lazy operations ([`Arith::mul_lazy`]: the lazy
+    /// representation of [`LazyMontgomery`](hachi_co_math::montgomery::LazyMontgomery), the
+    /// canonical operations otherwise), in two chains (the factors of even and of odd rank) that
+    /// the processor can run side by side, and the product of the chains is settled: the field is
+    /// commutative, so the same element as one chain.
+    #[inline(always)]
+    fn product<A: Arith<K>>(&self, arith: &A, u: &Ext<K>) -> Ext<K> {
+        let u2 = if self.pairs.is_empty() {
+            *u
+        } else {
+            arith.mul_lazy(u, u)
+        };
+        let mut factors = self
+            .pairs
+            .iter()
+            .map(|(sum, neg_product)| {
+                let su = arith.scale_out_lazy(u, *sum);
+                arith.sub_base_lazy(&arith.sub_lazy(&u2, &su), *neg_product)
+            })
+            .chain(self.single.map(|c| arith.sub_base_lazy(u, c)));
+        let Some(mut even) = factors.next() else {
+            return self.one;
+        };
+        let Some(mut odd) = factors.next() else {
+            return arith.settle(&even);
+        };
+        while let Some(v) = factors.next() {
+            even = arith.mul_lazy(&even, &v);
+            let Some(v) = factors.next() else { break };
+            odd = arith.mul_lazy(&odd, &v);
+        }
+        arith.settle(&arith.mul_lazy(&even, &odd))
     }
 
     /// $w \prod\_c (u - c^2)$ for $u = w^2$, both in the working representation: [`range_eval`] of
     /// $w$.
     #[inline(always)]
-    fn eval<const K: usize, A: Arith<K>>(&self, arith: &A, u: &Ext<K>, w: &Ext<K>) -> Ext<K> {
-        let mut product: Option<Ext<K>> = None;
-        if !self.pairs.is_empty() {
-            let u2 = arith.mul(u, u);
-            for (sum, neg_product) in &self.pairs {
-                let v = arith.sub_base(&arith.sub(&u2, &arith.scale_out(u, *sum)), *neg_product);
-                product = Some(product.map_or(v, |x| arith.mul(&x, &v)));
-            }
-        }
-        if let Some(c) = self.single {
-            let v = arith.sub_base(u, c);
-            product = Some(product.map_or(v, |x| arith.mul(&x, &v)));
-        }
-        product.map_or(*w, |x| arith.mul(&x, w))
+    fn eval<A: Arith<K>>(&self, arith: &A, u: &Ext<K>, w: &Ext<K>) -> Ext<K> {
+        arith.mul(&self.product(arith, u), w)
     }
 }
 
@@ -2351,8 +2383,8 @@ mod tests {
     }
 
     /// The pairs of factors against the product one factor at a time, for every base up to 17
-    /// (an even and an odd number of factors, none, one), in both arithmetics, at random points and
-    /// at the roots.
+    /// (an even and an odd number of factors, none, one), in the three arithmetics (the canonical
+    /// one, Montgomery's and its lazy representation), at random points and at the roots.
     #[test]
     fn the_pairs_of_factors_give_the_range_product() {
         let q = 34801213478789u64; // secure-l16
@@ -2365,7 +2397,7 @@ mod tests {
             points.extend((0..b).map(|c| f.from_base(c)));
             points.extend((0..b).map(|c| f.from_base(f.zq().neg(c))));
             for w in &points {
-                let canonical = RangePairs::new(&f, f.zq(), range.squares());
+                let canonical = RangePairs::new(&f, &f, range.squares());
                 let u = f.mul(w, w);
                 let squares: Vec<u64> = range.squares().to_vec();
                 assert_eq!(
@@ -2373,7 +2405,7 @@ mod tests {
                     range_eval(&f, w, &squares),
                     "b = {b}"
                 );
-                let pairs = RangePairs::new(&mont, f.zq(), range.squares());
+                let pairs = RangePairs::new(&mont, &f, range.squares());
                 let (wm, entered) = (mont.enter(w), squares.iter().map(|c| mont.enter_base(*c)));
                 let entered: Vec<u64> = entered.collect();
                 let um = mont.mul(&wm, &wm);
@@ -2381,6 +2413,15 @@ mod tests {
                     mont.leave(&pairs.eval(&mont, &um, &wm)),
                     mont.leave(&range_eval(&mont, &wm, &entered)),
                     "b = {b}, Montgomery"
+                );
+                let lazy = mont
+                    .lazy()
+                    .expect("secure-l16's modulus admits the lazy form");
+                let lazy_pairs = RangePairs::new(&lazy, &f, range.squares());
+                assert_eq!(
+                    lazy_pairs.eval(&lazy, &um, &wm),
+                    pairs.eval(&mont, &um, &wm),
+                    "b = {b}, lazy"
                 );
                 if b > 0 {
                     assert_eq!(canonical.eval(&f, &u, w), range.eval(&f, w), "b = {b}");
