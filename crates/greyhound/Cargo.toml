@@ -23,3 +23,5 @@ thiserror.workspace = true
 [dev-dependencies]
 # For the cross-check of the tail's value with Hachi's `table_eval`.
 hachi.workspace = true
+# For the pinned proofs.
+sha2.workspace = true

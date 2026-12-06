@@ -427,6 +427,33 @@ fn honest_runs_with_the_greyhound_tail_are_accepted() {
     }
 }
 
+/// The proof of an honest run at toy-n2 with the Greyhound tail, pinned: the SHA-256 of its
+/// encoding (`EvalProof::to_bytes`), which carries the tail's LaBRADOR proof by jali. A
+/// regression value of this implementation and of jali, not an independent known answer:
+/// computed with jali 0.3.2 and unchanged with 0.4.1 (2026-12-05). A change of the protocol, the
+/// encoding, the tail or jali's proofs changes it, which must then be deliberate, with the value
+/// updated.
+#[cfg(feature = "greyhound")]
+#[test]
+fn proofs_with_the_greyhound_tail_are_pinned() {
+    use sha2::{Digest, Sha256};
+    let name = "toy-n2";
+    let r = run(name, 2, 3, |c| greyhound_base(c, name, 3));
+    let bytes = r.proof().to_bytes();
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        (bytes.len(), digest.as_str()),
+        (
+            169568,
+            "082dc37510fe8a852c01adf2fd0bc3365cea80a003e9d7ec31659ac7e4f68255"
+        ),
+        "{name}: the composed proof's length and SHA-256"
+    );
+}
+
 /// The schedules and sizes of the secure presets with the Greyhound tail of the harness's suffix
 /// `-greyhound`, next to the presets without it: per opening ($\widetilde w$, $g\_0$, $g\_1$) the
 /// iterations and the last table's $L$, the words of the openings, and the proof's bytes of

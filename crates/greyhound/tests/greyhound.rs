@@ -152,6 +152,55 @@ fn proofs_verify_and_tampering_fails() {
     assert!(verify(&pp, &com, x, y2, &proof2).is_err());
 }
 
+/// Proofs at fixed inputs, pinned: the SHA-256 of the commitment's and the proof's encodings at
+/// q = 2^32 - 99 and at two moduli of Hachi-Co's presets (53.3 and 61.1 bits). Regression values
+/// of this implementation and of jali's LaBRADOR, not independent known answers: computed with
+/// jali 0.3.2 and unchanged with 0.4.1 (2026-12-05). A change of the transcript, the encodings,
+/// the relation or jali's proofs changes them, which must then be deliberate, with the values
+/// updated.
+#[test]
+fn proofs_are_pinned() {
+    use sha2::{Digest, Sha256};
+    let pinned: [(u64, usize, &str); 3] = [
+        (
+            Q32,
+            256,
+            "36a7cf457d5a849c15197d79da21df41be4e1b1095c301992c2e9b75cc2c73cf",
+        ),
+        (
+            10916536653611741,
+            16,
+            "3d789bb248bc2a4c28753393bfbef72bf6354a32a05726dafbefb4bdc6f05da4",
+        ),
+        (
+            2402958527344632421,
+            16,
+            "81cf08d09e4bf2ca7f6faca6ddfbcb7517d6f73760dbeb4674fc38e2c246df9d",
+        ),
+    ];
+    let got: Vec<(u64, usize, String)> = pinned
+        .iter()
+        .map(|&(q, len, _)| {
+            let (pp, pk) = setup(len, q);
+            let poly = random_poly(q, len, 11);
+            let (com, opening) = commit(&pp, &pk, &poly).unwrap();
+            let (y, proof) = prove(&pp, &com, &opening, &poly, 43).unwrap();
+            verify(&pp, &com, 43, y, &proof).unwrap();
+            let p = pp.params();
+            let mut h = Sha256::new();
+            h.update(com.to_bytes(p));
+            h.update(proof.to_bytes(p));
+            let digest = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            (q, len, digest)
+        })
+        .collect();
+    let want: Vec<(u64, usize, String)> = pinned
+        .iter()
+        .map(|&(q, len, d)| (q, len, d.to_owned()))
+        .collect();
+    assert_eq!(got, want);
+}
+
 /// jali 0.3.1 takes moduli up to 2^62 (0.3.0 stopped at 2^48): proofs at C's
 /// LOGQ = 56 modulus and at three moduli of Hachi-Co's presets (53.3, 56.4 and 61.1 bits).
 #[test]

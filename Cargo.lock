@@ -350,6 +350,7 @@ dependencies = [
  "jali",
  "rand",
  "rayon",
+ "sha2",
  "thiserror",
 ]
 
