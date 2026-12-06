@@ -353,11 +353,13 @@ fn sparse_products_equal_the_exact_product() {
 fn signed_sparse_products_reduce_to_the_products_in_the_ring() {
     let mut rng = rng(18);
     for q in [5u64, Q32, Q52, Q61, Q63] {
-        for d in [2usize, 16, 256] {
+        for d in [2usize, 16, 32, 64, 256] {
             let ring = Ring::new(q, d).unwrap();
             for round in 0..12 {
                 let mut start: Vec<i64> = (0..d).map(|_| rng.random_range(-40..40)).collect();
                 let mut narrow: Vec<i32> = start.iter().map(|x| *x as i32).collect();
+                let (mut blocked, mut blocked32) = (start.clone(), narrow.clone());
+                let (mut doubled, mut doubled32) = (Vec::new(), Vec::new());
                 let mut acc = ring.from_i64(&start).unwrap();
                 for _ in 0..2 {
                     let mut c = vec![0i64; d];
@@ -382,6 +384,15 @@ fn signed_sparse_products_reduce_to_the_products_in_the_ring() {
                     let a32: Vec<i32> = a.iter().map(|x| *x as i32).collect();
                     ring.add_sparse_product_signed_i32(&mut narrow, &sparse, &a32)
                         .unwrap();
+                    ring.add_sparse_product_signed_with(&mut blocked, &sparse, &a, &mut doubled)
+                        .unwrap();
+                    ring.add_sparse_product_signed_i32_with(
+                        &mut blocked32,
+                        &sparse,
+                        &a32,
+                        &mut doubled32,
+                    )
+                    .unwrap();
                     ring.add_sparse_product(&mut acc, &sparse, &ring.from_i64(&a).unwrap())
                         .unwrap();
                 }
@@ -396,6 +407,9 @@ fn signed_sparse_products_reduce_to_the_products_in_the_ring() {
                     start,
                     "q {q} d {d} round {round}, i32"
                 );
+                // The blocked forms (the loops below 32 coefficients) give the same integers.
+                assert_eq!(blocked, start, "q {q} d {d} round {round}, blocked");
+                assert_eq!(blocked32, narrow, "q {q} d {d} round {round}, blocked i32");
             }
         }
     }
@@ -413,6 +427,27 @@ fn signed_sparse_products_reduce_to_the_products_in_the_ring() {
         ring.add_sparse_product_signed_i32(&mut [0; 15], &sparse, &[0; 16])
             .is_err()
     );
+    let ring = Ring::new(Q32, 64).unwrap();
+    let sparse = ring.sparse(&[0; 64]).unwrap();
+    let mut doubled = Vec::new();
+    assert!(
+        ring.add_sparse_product_signed_with(&mut [0; 63], &sparse, &[0; 64], &mut doubled)
+            .is_err()
+    );
+    assert!(
+        ring.add_sparse_product_signed_with(&mut [0; 64], &sparse, &[0; 63], &mut doubled)
+            .is_err()
+    );
+    // A weight beyond i32 (a residue below q = 2^32 - 99) is refused before any sum moves.
+    let mut wide = vec![0i64; 64];
+    wide[5] = 3_000_000_000;
+    let heavy = ring.sparse(&wide).unwrap();
+    let mut sums = [7i32; 64];
+    assert_eq!(
+        ring.add_sparse_product_signed_i32_with(&mut sums, &heavy, &[1; 64], &mut Vec::new()),
+        Err(Error::Overflow)
+    );
+    assert_eq!(sums, [7; 64]);
 }
 
 #[test]

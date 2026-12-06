@@ -51,6 +51,10 @@ impl Sparse {
     }
 }
 
+/// The entries of the sums that [`Ring::add_sparse_product_signed_with`] keeps in registers while it
+/// adds every term of the challenge: four 256-bit vectors of `i32`, eight of `i64`.
+const SPARSE_BLOCK: usize = 32;
+
 /// The ring $\mathcal R_q = \mathbb Z_q\[X\]/(X^d + 1)$ (draft `4_preliminaries.tex`:67) with its
 /// exact multiplication plan. Cloning is cheap (the plan is shared).
 #[derive(Clone, Debug)]
@@ -573,6 +577,108 @@ impl Ring {
         a: &[i32],
     ) -> Result<()> {
         self.sparse_product_into(acc, c, a)
+    }
+
+    /// [`Ring::add_sparse_product_signed`] in another order, for many calls: the same sums, each
+    /// entry of `acc` read and written once instead of once per term of $c$. The row is doubled
+    /// negacyclically in `doubled`, $(-a\_0, \dots, -a\_{d-1}, a\_0, \dots, a\_{d-1})$, so that the
+    /// term $c\_j X^j a$ is $c\_j$ times the $d$ entries from $d - j$ (entry $k$ is $a\_{k-j}$ for
+    /// $k \ge j$ and $-a\_{k-j+d}$ below); each block of `SPARSE_BLOCK` entries of `acc` takes
+    /// every term in registers, then is stored. An integer sum in another order is the same
+    /// integer, and each partial sum is a sum of some of the same terms, so within the caller's
+    /// bound as before. `doubled` is a scratch buffer, reused across calls. Degrees below
+    /// `SPARSE_BLOCK` take the loops of [`Ring::add_sparse_product_signed`].
+    ///
+    /// # Errors
+    /// As [`Ring::add_sparse_product_signed`].
+    pub fn add_sparse_product_signed_with(
+        &self,
+        acc: &mut [i64],
+        c: &Sparse,
+        a: &[i64],
+        doubled: &mut Vec<i64>,
+    ) -> Result<()> {
+        self.sparse_product_blocked(acc, c, a, doubled)
+    }
+
+    /// [`Ring::add_sparse_product_signed_with`] in `i32`, as [`Ring::add_sparse_product_signed_i32`]
+    /// is [`Ring::add_sparse_product_signed`] in `i32`.
+    ///
+    /// # Errors
+    /// As [`Ring::add_sparse_product_signed_i32`].
+    pub fn add_sparse_product_signed_i32_with(
+        &self,
+        acc: &mut [i32],
+        c: &Sparse,
+        a: &[i32],
+        doubled: &mut Vec<i32>,
+    ) -> Result<()> {
+        self.sparse_product_blocked(acc, c, a, doubled)
+    }
+
+    /// The loops of [`Ring::add_sparse_product_signed_with`] for an integer type `T`.
+    fn sparse_product_blocked<T>(
+        &self,
+        acc: &mut [T],
+        c: &Sparse,
+        a: &[T],
+        doubled: &mut Vec<T>,
+    ) -> Result<()>
+    where
+        T: Copy
+            + core::ops::AddAssign
+            + core::ops::SubAssign
+            + core::ops::Mul<Output = T>
+            + core::ops::Neg<Output = T>
+            + TryFrom<i64>,
+    {
+        let d = self.d;
+        if !d.is_multiple_of(SPARSE_BLOCK) {
+            return self.sparse_product_into(acc, c, a);
+        }
+        for len in [acc.len(), a.len()] {
+            if len != d {
+                return Err(Error::Length {
+                    expected: d,
+                    actual: len,
+                });
+            }
+        }
+        // Every weight of c fits T before any sum moves, as in the loops above.
+        for (_, w, _, negative) in &c.terms {
+            let s = if *negative { -(*w as i64) } else { *w as i64 };
+            T::try_from(s).map_err(|_| Error::Overflow)?;
+        }
+        doubled.clear();
+        doubled.extend(a.iter().map(|x| -*x));
+        doubled.extend_from_slice(a);
+        let (blocks, _) = acc.as_chunks_mut::<SPARSE_BLOCK>();
+        for (block, out) in blocks.iter_mut().enumerate() {
+            let at = block * SPARSE_BLOCK;
+            let mut sums = *out;
+            for (j, w, _, negative) in &c.terms {
+                let window = &doubled[d - j + at..][..SPARSE_BLOCK];
+                if *w == 1 {
+                    if *negative {
+                        for (sum, x) in sums.iter_mut().zip(window) {
+                            *sum -= *x;
+                        }
+                    } else {
+                        for (sum, x) in sums.iter_mut().zip(window) {
+                            *sum += *x;
+                        }
+                    }
+                } else {
+                    let s = if *negative { -(*w as i64) } else { *w as i64 };
+                    let s = T::try_from(s).map_err(|_| Error::Overflow)?;
+                    for (sum, x) in sums.iter_mut().zip(window) {
+                        *sum += s * *x;
+                    }
+                }
+            }
+            *out = sums;
+        }
+        Ok(())
     }
 
     /// The loops of [`Ring::add_sparse_product_signed`] for an integer type `T`.

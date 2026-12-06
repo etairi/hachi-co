@@ -451,7 +451,7 @@ fn fold_message<const K: usize>(
 /// G^{-1}(\mathbf m_i)$, element by element: for each ring element $e$ of a chunk (in parallel),
 /// the $\delta$ digit rows of $m_{i,e}$ of every chunk $i$ are formed in a scratch buffer
 /// ([`g_inv_rows`]) and $c_i$ times each is added to one of $\delta$ accumulators of signed
-/// integers ([`Ring::add_sparse_product_signed`]), which are reduced modulo $q$ at the end.
+/// integers ([`Ring::add_sparse_product_signed_with`]), which are reduced modulo $q$ at the end.
 /// Output entry $e\delta + k$ is digit $k$ of element $e$, as in [`g_inv`]. The integer sums are
 /// those of [`fold_chunks`] before reduction, so the result is the same, without the decomposed
 /// chunks in memory and without a reduction per term. `None` if the sums could leave `i64`: each
@@ -511,13 +511,19 @@ fn fold_message_digits_i64<const K: usize>(
         accs.par_chunks_mut(delta * d)
             .enumerate()
             .try_for_each_init(
-                || (vec![0i64; delta * d], vec![0i64; d]),
-                |(digits, scratch), (e, acc)| -> Result<()> {
+                || {
+                    (
+                        vec![0i64; delta * d],
+                        vec![0i64; d],
+                        Vec::with_capacity(2 * d),
+                    )
+                },
+                |(digits, scratch, doubled), (e, acc)| -> Result<()> {
                     for i in range.clone() {
                         let element = message.element(i, e)?;
                         g_inv_rows(ring.zq(), b, delta, &element.0, digits, scratch)?;
                         for (sum, row) in acc.chunks_exact_mut(d).zip(digits.chunks_exact(d)) {
-                            ring.add_sparse_product_signed(sum, &sparse[i], row)?;
+                            ring.add_sparse_product_signed_with(sum, &sparse[i], row, doubled)?;
                         }
                     }
                     Ok(())
@@ -537,8 +543,8 @@ fn fold_message_digits_i64<const K: usize>(
 
 /// [`fold_message_digits`] with `i32` accumulators, for sums that the caller has bounded below
 /// $2^{31}$: the digits of each element are formed in `i64` ([`g_inv_rows`]), narrowed (they are
-/// at most $b/2$ in absolute value) and added by [`Ring::add_sparse_product_signed_i32`]. The same
-/// integers, so the same ring elements.
+/// at most $b/2$ in absolute value) and added by [`Ring::add_sparse_product_signed_i32_with`]. The
+/// same integers, so the same ring elements.
 fn fold_message_digits_i32<const K: usize>(
     ctx: &Ctx<K>,
     delta: usize,
@@ -555,18 +561,31 @@ fn fold_message_digits_i32<const K: usize>(
         accs.par_chunks_mut(delta * d)
             .enumerate()
             .try_for_each_init(
-                || (vec![0i64; delta * d], vec![0i64; d], vec![0i32; delta * d]),
-                |(digits, scratch, narrow), (e, acc)| -> Result<()> {
+                || {
+                    (
+                        vec![0i64; delta * d],
+                        vec![0i64; d],
+                        vec![0i32; delta * d],
+                        Vec::with_capacity(2 * d),
+                    )
+                },
+                |(digits, scratch, narrow, doubled), (e, acc)| -> Result<()> {
                     for i in range.clone() {
                         let element = message.element(i, e)?;
                         g_inv_rows(ring.zq(), b, delta, &element.0, digits, scratch)?;
+                        // One check for the row, without an early exit, then a narrowing: both
+                        // vectorize.
+                        if digits
+                            .iter()
+                            .fold(false, |wide, x| wide | (i64::from(*x as i32) != *x))
+                        {
+                            return Err(Error::Protocol("a digit does not fit 32 bits".into()));
+                        }
                         for (n, x) in narrow.iter_mut().zip(digits.iter()) {
-                            *n = i32::try_from(*x).map_err(|_| {
-                                Error::Protocol("a digit does not fit 32 bits".into())
-                            })?;
+                            *n = *x as i32;
                         }
                         for (sum, row) in acc.chunks_exact_mut(d).zip(narrow.chunks_exact(d)) {
-                            ring.add_sparse_product_signed_i32(sum, &sparse[i], row)?;
+                            ring.add_sparse_product_signed_i32_with(sum, &sparse[i], row, doubled)?;
                         }
                     }
                     Ok(())
@@ -2201,11 +2220,18 @@ mod tests {
         // fold_message_digits against fold_chunks over Committed::digits: bases that are powers
         // of two and one that is not, the least number of digits and one more, challenges with
         // coefficients of both signs up to 3 in absolute value (one at X^(d-1)), and residues at
-        // both ends of Z_q.
-        for b in [2u64, 3, 4, 8, 16] {
+        // both ends of Z_q; degrees 16 (the sparse products' loops) and 64 (their blocks).
+        for (b, n) in [
+            (2u64, 16usize),
+            (3, 16),
+            (4, 16),
+            (8, 16),
+            (16, 16),
+            (16, 64),
+        ] {
             let choices = HachiChoices {
                 b,
-                ..HachiChoices::toy(16)
+                ..HachiChoices::toy(n)
             };
             let ctx = Ctx::<K>::new(Q, choices).unwrap();
             let (ring, d) = (&ctx.ring, ctx.d());
