@@ -1285,23 +1285,24 @@ impl<const K: usize> PartyProver<K> {
         let dm = arith.enter(&f.sub(&m_hi, &m_lo));
         let (mut w, mut m, mut e) = (hi, arith.enter(&m_hi), *e_hi);
         let (n0, n1) = (acc.rp.len(), acc.m.len());
+        // The products go into the unreduced sums, reduced once per flush as the other pairs'.
         for t in 0..n0.max(n1) {
             let index = (w + small.reach) as usize;
             let value = small.value[index];
             if t < n0 {
                 if range {
-                    let rp = arith.scale_out(&e, small.range[index]);
-                    acc.rp[t] = arith.add(&acc.rp[t], &rp);
+                    arith.scale_wide(&mut acc.rp_wide[t], &e, small.range[index]);
                 }
-                acc.w[t] = arith.add(&acc.w[t], &arith.scale_out(&e, value));
+                arith.scale_wide(&mut acc.w_wide[t], &e, value);
             }
             if t < n1 {
-                acc.m[t] = arith.add(&acc.m[t], &arith.scale_out(&m, value));
+                arith.scale_wide(&mut acc.m_wide[t], &m, value);
             }
             w += hi - lo;
             m = arith.add(&m, &dm);
             e = arith.add(&e, de);
         }
+        acc.added(arith);
     }
 
     /// [`PartyProver::accumulate_pair`] in round 2 for a point $x$ whose entries
@@ -1332,8 +1333,8 @@ impl<const K: usize> PartyProver<K> {
             let width = plane.width as i64;
             let mut index = (x1 + plane.reach) * width + y1 + 2 * plane.reach;
             let step = dx * width + dy;
-            for rp in acc.rp.iter_mut().take(n0) {
-                *rp = arith.add(rp, &arith.mul(e, &plane.range[index as usize]));
+            for wide in acc.rp_wide.iter_mut().take(n0) {
+                arith.mul_wide(wide, e, &plane.range[index as usize]);
                 index += step;
             }
         }
@@ -1348,11 +1349,12 @@ impl<const K: usize> PartyProver<K> {
         let (mut w, dw) = (point(x1, y1), point(dx, dy));
         let dm = arith.enter(&f.sub(&m_hi, &m_lo));
         let mut m = arith.enter(&m_hi);
-        for out in acc.m.iter_mut().take(n1) {
-            *out = arith.add(out, &arith.mul(&w, &m));
+        for wide in acc.m_wide.iter_mut().take(n1) {
+            arith.mul_wide(wide, &w, &m);
             w = arith.add(&w, &dw);
             m = arith.add(&m, &dm);
         }
+        acc.added(arith);
     }
 
     /// Binds the variable of the current round to the coin $a\_r$ in every table
@@ -2430,9 +2432,9 @@ mod tests {
         }
     }
 
-    /// The time of the rounds after the second at secure-l16-n2-a8 (b = 16, 2^24 points), on a
-    /// table of random digits, random M* and coins, in the arithmetic the prover picks; rounds 1
-    /// and 2 are run first and not timed. Prints the time and a digest of the round values.
+    /// The time of rounds 1 and 2 and of the rounds after them, to the sixth, at secure-l16-n2-a8
+    /// (b = 16, 2^24 points), on a table of random digits, random M* and coins, in the arithmetic
+    /// the prover picks. Prints the times and a digest of the round values.
     #[test]
     #[ignore = "timing: cargo test --release -p hachi-co-sumcheck --lib timings_later_rounds -- --ignored --nocapture"]
     fn timings_later_rounds() {
@@ -2469,12 +2471,14 @@ mod tests {
         let mut prover = PartyProver::new(&ctx, 1, w, None, g0, g1).unwrap();
         prover.start(&coins, mstar).unwrap();
         let mut digest = 0u64;
-        let mut timed = 0.0;
+        let (mut early, mut timed) = (0.0, 0.0);
         for r in 1..=6 {
             let start = Instant::now();
             let values = prover.round_values().unwrap();
             if r >= 3 {
                 timed += start.elapsed().as_secs_f64();
+            } else {
+                early += start.elapsed().as_secs_f64();
             }
             for v in values.f0.iter().chain(&values.f1) {
                 digest = digest.rotate_left(7) ^ v.0[0] ^ v.0[3].rotate_left(29);
@@ -2482,7 +2486,7 @@ mod tests {
             prover.bind(&rng.ext(q)).unwrap();
         }
         println!(
-            "secure-l16-n2-a8, 2^{} points, {} threads: rounds 3 to 6 {timed:.2} s, digest {digest:016x}",
+            "secure-l16-n2-a8, 2^{} points, {} threads: rounds 1 and 2 {early:.2} s, rounds 3 to 6 {timed:.2} s, digest {digest:016x}",
             l.ell_pp,
             rayon::current_num_threads()
         );

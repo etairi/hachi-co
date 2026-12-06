@@ -46,6 +46,16 @@ pub trait Arith<const K: usize> {
     /// The products that a `wide` may hold between two reductions.
     fn wide_capacity(&self) -> usize;
 
+    /// Adds the product of `x` by the base-field `c` (as for [`Arith::scale_out`]) to the sums
+    /// `wide` before its reduction ([`Arith::reduce_wide`]), as one of the at most
+    /// [`Arith::wide_capacity`] products between two reductions. The default is
+    /// [`Arith::mul_wide`] by $c$ as an element of $\mathbb F\_{q^K}$.
+    #[inline(always)]
+    fn scale_wide(&self, wide: &mut [u128; K], x: &Ext<K>, c: u64) {
+        let y = Ext(core::array::from_fn(|i| if i == 0 { c } else { 0 }));
+        self.mul_wide(wide, x, &y);
+    }
+
     // The lazy representation, for chains of products: an element of the working representation
     // with coordinates in [0, 2q), congruent to its canonical ones modulo q. The operations below
     // take and give it, and [`Arith::settle`] makes it canonical; canonical elements are lazy
@@ -333,6 +343,16 @@ impl<const K: usize> Arith<K> for Montgomery<K> {
         }
     }
 
+    /// $x\_m c \lt q^2$ per coordinate, within the bound of a product: REDC of the sum is the
+    /// sum of [`Arith::scale_out`]'s results.
+    #[inline(always)]
+    fn scale_wide(&self, wide: &mut [u128; K], x: &Ext<K>, c: u64) {
+        let c = u128::from(self.reduce(c));
+        for (w, v) in wide.iter_mut().zip(x.0) {
+            *w += u128::from(v) * c;
+        }
+    }
+
     /// REDC of each sum: below $q 2^{64}$ for at most [`Arith::wide_capacity`] products, and
     /// $\sum\_i T\_i R^{-1} \equiv \sum\_i \mathrm{REDC}(T\_i) \pmod q$, so the canonical
     /// sum of the reduced products.
@@ -404,6 +424,11 @@ impl<const K: usize> Arith<K> for LazyMontgomery<K> {
     #[inline(always)]
     fn mul_wide(&self, wide: &mut [u128; K], x: &Ext<K>, y: &Ext<K>) {
         self.0.mul_wide(wide, x, y);
+    }
+
+    #[inline(always)]
+    fn scale_wide(&self, wide: &mut [u128; K], x: &Ext<K>, c: u64) {
+        self.0.scale_wide(wide, x, c);
     }
 
     #[inline(always)]
@@ -588,6 +613,30 @@ mod tests {
                     sum = f.add(&sum, &f.mul(x, y));
                 }
                 assert_eq!(Arith::reduce_wide(&f, &wide), sum, "canonical, q = {q}");
+                // Products by base-field constants (q - 1 at the top), in both arithmetics.
+                let cs: Vec<u64> = ys.iter().map(|y| y.0[0]).collect();
+                for (wide_sum, sum) in [
+                    {
+                        let mut wide = [0u128; K];
+                        let mut sum = Ext([0u64; K]);
+                        for (x, c) in mx.iter().zip(&cs) {
+                            mt.scale_wide(&mut wide, x, *c);
+                            sum = mt.add(&sum, &mt.scale_out(x, *c));
+                        }
+                        (mt.reduce_wide(&wide), sum)
+                    },
+                    {
+                        let mut wide = [0u128; K];
+                        let mut sum = f.zero();
+                        for (x, c) in xs.iter().zip(&cs) {
+                            Arith::scale_wide(&f, &mut wide, x, *c);
+                            sum = f.add(&sum, &f.scale(x, *c));
+                        }
+                        (Arith::reduce_wide(&f, &wide), sum)
+                    },
+                ] {
+                    assert_eq!(wide_sum, sum, "scaled, q = {q}, K = {K}, {count} products");
+                }
             }
         }
     }
