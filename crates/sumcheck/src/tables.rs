@@ -1245,6 +1245,71 @@ impl<const K: usize> MStarParts<K> {
         v
     }
 
+    /// The number of row variables: the table has $2^{\mathrm{row\_bits}}$ rows of $2d$ points.
+    pub fn row_bits(&self) -> usize {
+        (self.size.trailing_zeros() as usize).saturating_sub(self.shift)
+    }
+
+    /// The first term's row factors of the table bound to `coins`, in order, each binding the top
+    /// remaining row variable as a bind binds a table: $R\_k\[u\]$ for the rows of the bound table
+    /// ($2^{\mathrm{row\_bits} - k}$ for $k$ coins), from $R\[u\_0\]$ (`rows`, zero for $u\_0 \ge
+    /// \mu + n'$), in the working representation of `mont` (item 210). The points that an entry of the bound table
+    /// binds lie in one column $l\_0$, whose factor $\alpha^{l\_0}$ is common to them: so the
+    /// entry's first term is $R\_k\[u\_0\] \alpha^{l\_0}$ ([`MStarParts::row_term`]) and its other
+    /// terms are those of its points bound ([`MStarParts::extra`]). `None` if the coins are more
+    /// than the row variables.
+    pub fn bound_rows(&self, field: &Fqk<K>, coins: &[Ext<K>]) -> Option<Vec<Ext<K>>> {
+        let bits = self.row_bits();
+        if coins.len() > bits {
+            return None;
+        }
+        let leave = |v: &Ext<K>| match &self.mont {
+            Some(m) => m.leave(v),
+            None => *v,
+        };
+        let mut table: Vec<Ext<K>> = (0..1usize << bits)
+            .map(|u| self.rows.get(u).map_or(field.zero(), leave))
+            .collect();
+        for a in coins {
+            let half = table.len() / 2;
+            let (lo, hi) = table.split_at_mut(half);
+            for (l, h) in lo.iter_mut().zip(hi.iter()) {
+                *l = field.add(l, &field.mul(a, &field.sub(h, l)));
+            }
+            table.truncate(half);
+        }
+        if let Some(m) = &self.mont {
+            table.iter_mut().for_each(|v| *v = m.enter(v));
+        }
+        Some(table)
+    }
+
+    /// The first term of entry $x$ of the table bound to coins whose row factors are `rows`
+    /// ([`MStarParts::bound_rows`]): $R\_k\[u\_0\] \alpha^{l\_0}$, canonical.
+    #[inline]
+    pub fn row_term(&self, field: &Fqk<K>, rows: &[Ext<K>], x: usize) -> Ext<K> {
+        let (u0, l0) = (x >> self.shift, x & ((1 << self.shift) - 1));
+        match &self.mont {
+            Some(m) => m.mul(&rows[u0], &self.apow[l0]),
+            None => field.mul(&rows[u0], &self.apow[l0]),
+        }
+    }
+
+    /// The terms of entry $x$ of [`mstar_table`] after the first ([`MStarParts::at`]): the second
+    /// term's and that of $\mathrm{eq}\_1$, `None` where there are none.
+    #[inline]
+    pub fn extra(&self, field: &Fqk<K>, x: usize) -> Option<Ext<K>> {
+        let (u0, l0) = (x >> self.shift, x & ((1 << self.shift) - 1));
+        if u0 == self.u && l0 < self.d {
+            Some(self.second[l0])
+        } else if u0 < self.mu + self.np && l0 >= self.d {
+            let i = self.np + self.d + u0 + (l0 - self.d) * (self.mu + self.np);
+            Some(self.eq1.at(field, i))
+        } else {
+            None
+        }
+    }
+
     /// The whole table, [`MStarParts::at`] at every point.
     pub fn table(&self, field: &Fqk<K>) -> Vec<Ext<K>> {
         (0..self.size)

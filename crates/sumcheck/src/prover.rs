@@ -59,7 +59,10 @@ struct Running<const K: usize> {
 /// ([`MStarParts::at`], then bound to $a\_1$ and to $a\_1, a\_2$ as the first two binds bind a
 /// table), so that neither its table of $2^{\ell''}$ entries nor the tables bound to one and two
 /// coins are held, then the table bound by the coins so far (formed bound to $a\_1, a\_2, a\_3$ by
-/// the third bind, or to $a\_1, a\_2$ by the second for a hypercube of two variables).
+/// the third bind, or to $a\_1, a\_2$ by the second for a hypercube of two variables). The bound
+/// forms hold the row factors bound to their coins ([`MStarParts::bound_rows`], `None` when the
+/// coins reach past the row variables), from which an entry's first term is one product (item
+/// 210).
 #[derive(Clone, Debug)]
 enum MStar<const K: usize> {
     /// The table, canonical.
@@ -67,30 +70,63 @@ enum MStar<const K: usize> {
     /// The parts, before the first bind.
     Parts(MStarParts<K>),
     /// The parts and $a\_1$, between the first and the second bind.
-    Bound(MStarParts<K>, Coin<K>),
+    Bound(MStarParts<K>, Coin<K>, Option<Vec<Ext<K>>>),
     /// The parts, $a\_1$ and $a\_2$, between the second and the third bind.
-    Bound2(MStarParts<K>, Coin<K>, Coin<K>),
+    Bound2(MStarParts<K>, Coin<K>, Coin<K>, Option<Vec<Ext<K>>>),
     /// The parts and the coins $a\_1, \dots, a\_k$ ($k \ge 3$), when rounds after the third read
     /// the parts too ([`PartyProver::deep_rounds`]).
-    Deep(MStarParts<K>, Vec<Coin<K>>),
+    Deep(MStarParts<K>, Vec<Coin<K>>, Option<Vec<Ext<K>>>),
+}
+
+/// $l + a (h - l)$ for terms $l$ and $h$ that may be absent (zero): absent if both are.
+#[inline(always)]
+fn bind_terms<const K: usize>(
+    field: &Fqk<K>,
+    a: &Coin<K>,
+    lo: Option<Ext<K>>,
+    hi: Option<Ext<K>>,
+) -> Option<Ext<K>> {
+    if lo.is_none() && hi.is_none() {
+        return None;
+    }
+    let (lo, hi) = (lo.unwrap_or(field.zero()), hi.unwrap_or(field.zero()));
+    Some(field.add(&lo, &a.times(field, &field.sub(&hi, &lo))))
 }
 
 impl<const K: usize> MStar<K> {
     /// Entry $x$, canonical: for [`MStar::Bound`] the entry $T\[x\] + a\_1 (T\[x + h\] - T\[x\])$ of
     /// the table $T$ of the parts, and for [`MStar::Bound2`] the same with $a\_2$ of that table
     /// bound to $a\_1$: the values that [`fold`] gives them (the product of a coin by a canonical
-    /// difference is the same field element in either arithmetic, and canonical).
+    /// difference is the same field element in either arithmetic, and canonical). With the bound
+    /// row factors, the first term of the parts is bound once for all their columns, and the
+    /// other terms are bound where there are any: the bind is linear and the column factor is
+    /// common to the points it binds, so the same element.
     #[inline(always)]
     fn at(&self, field: &Fqk<K>, x: usize) -> Ext<K> {
         match self {
             Self::Table(table) => table[x],
             Self::Parts(parts) => parts.at(field, x),
-            Self::Bound(parts, a1) => {
+            Self::Bound(parts, a1, Some(rows)) => {
+                let h = parts.len() / 2;
+                let v = parts.row_term(field, rows, x);
+                let extra = bind_terms(field, a1, parts.extra(field, x), parts.extra(field, x + h));
+                extra.map_or(v, |e| field.add(&v, &e))
+            }
+            Self::Bound(parts, a1, None) => {
                 let h = parts.len() / 2;
                 let (lo, hi) = (parts.at(field, x), parts.at(field, x + h));
                 field.add(&lo, &a1.times(field, &field.sub(&hi, &lo)))
             }
-            Self::Bound2(parts, a1, a2) => {
+            Self::Bound2(parts, a1, a2, Some(rows)) => {
+                let (h, q) = (parts.len() / 2, parts.len() / 4);
+                let bound = |y: usize| {
+                    bind_terms(field, a1, parts.extra(field, y), parts.extra(field, y + h))
+                };
+                let v = parts.row_term(field, rows, x);
+                let extra = bind_terms(field, a2, bound(x), bound(x + q));
+                extra.map_or(v, |e| field.add(&v, &e))
+            }
+            Self::Bound2(parts, a1, a2, None) => {
                 let (h, q) = (parts.len() / 2, parts.len() / 4);
                 let bound = |y: usize| {
                     let (lo, hi) = (parts.at(field, y), parts.at(field, y + h));
@@ -99,27 +135,54 @@ impl<const K: usize> MStar<K> {
                 let (lo, hi) = (bound(x), bound(x + q));
                 field.add(&lo, &a2.times(field, &field.sub(&hi, &lo)))
             }
-            Self::Deep(parts, coins) => {
-                // The 2^k entries of the parts that entry x binds, then the coins in order, each
-                // binding the top remaining bit as `fold` binds a table.
+            Self::Deep(parts, coins, rows) => {
+                // The 2^k entries of the parts that entry x binds (their other terms only, with
+                // the bound row factors), then the coins in order, each binding the top remaining
+                // bit as `fold` binds a table.
                 let k = coins.len();
                 let stride = parts.len() >> k;
                 let mut values = [field.zero(); 1 << MAX_DEEP_COINS];
+                let mut any = rows.is_none();
                 for (c, v) in values.iter_mut().take(1 << k).enumerate() {
-                    *v = parts.at(field, x + c * stride);
-                }
-                let mut len = 1 << k;
-                for a in coins {
-                    len /= 2;
-                    for c in 0..len {
-                        values[c] = field.add(
-                            &values[c],
-                            &a.times(field, &field.sub(&values[c + len], &values[c])),
-                        );
+                    let y = x + c * stride;
+                    if rows.is_some() {
+                        if let Some(e) = parts.extra(field, y) {
+                            *v = e;
+                            any = true;
+                        }
+                    } else {
+                        *v = parts.at(field, y);
                     }
                 }
-                values[0]
+                if any {
+                    let mut len = 1 << k;
+                    for a in coins {
+                        len /= 2;
+                        for c in 0..len {
+                            values[c] = field.add(
+                                &values[c],
+                                &a.times(field, &field.sub(&values[c + len], &values[c])),
+                            );
+                        }
+                    }
+                }
+                match rows {
+                    Some(rows) => field.add(&parts.row_term(field, rows, x), &values[0]),
+                    None => values[0],
+                }
             }
+        }
+    }
+
+    /// [`MStar::Bound`], [`MStar::Bound2`] or [`MStar::Deep`] of `parts` and `coins`, with the
+    /// row factors bound to the coins.
+    fn bound(field: &Fqk<K>, parts: MStarParts<K>, coins: Vec<Coin<K>>) -> Self {
+        let canonical: Vec<Ext<K>> = coins.iter().map(|a| a.canonical).collect();
+        let rows = parts.bound_rows(field, &canonical);
+        match coins[..] {
+            [a1] => Self::Bound(parts, a1, rows),
+            [a1, a2] => Self::Bound2(parts, a1, a2, rows),
+            _ => Self::Deep(parts, coins, rows),
         }
     }
 
@@ -128,9 +191,9 @@ impl<const K: usize> MStar<K> {
         match self {
             Self::Table(table) => table.len(),
             Self::Parts(parts) => parts.len(),
-            Self::Bound(parts, _) => parts.len() / 2,
+            Self::Bound(parts, ..) => parts.len() / 2,
             Self::Bound2(parts, ..) => parts.len() / 4,
-            Self::Deep(parts, coins) => parts.len() >> coins.len(),
+            Self::Deep(parts, coins, _) => parts.len() >> coins.len(),
         }
     }
 }
@@ -1753,15 +1816,17 @@ fn fold_tables<const K: usize, A: Arith<K> + Sync, B: BaseTable>(
             fold(arith, f, &mut table, &coin);
             MStar::Table(table)
         }
-        MStar::Parts(parts) => MStar::Bound(parts, Coin::new(f, a)),
-        MStar::Bound(parts, a1) if run.tau.len() >= 3 => MStar::Bound2(parts, a1, Coin::new(f, a)),
-        // With deep rounds, rounds 4 .. 3 + deep read the parts and the coins as well.
-        MStar::Bound2(parts, a1, a2) if deep >= 1 => {
-            MStar::Deep(parts, Vec::from([a1, a2, Coin::new(f, a)]))
+        MStar::Parts(parts) => MStar::bound(f, parts, Vec::from([Coin::new(f, a)])),
+        MStar::Bound(parts, a1, _) if run.tau.len() >= 3 => {
+            MStar::bound(f, parts, Vec::from([a1, Coin::new(f, a)]))
         }
-        MStar::Deep(parts, mut coins) if coins.len() < 2 + deep => {
+        // With deep rounds, rounds 4 .. 3 + deep read the parts and the coins as well.
+        MStar::Bound2(parts, a1, a2, _) if deep >= 1 => {
+            MStar::bound(f, parts, Vec::from([a1, a2, Coin::new(f, a)]))
+        }
+        MStar::Deep(parts, mut coins, _) if coins.len() < 2 + deep => {
             coins.push(Coin::new(f, a));
-            MStar::Deep(parts, coins)
+            MStar::bound(f, parts, coins)
         }
         bound @ (MStar::Bound(..) | MStar::Bound2(..) | MStar::Deep(..)) => {
             let h = bound.len() / 2;
@@ -2332,6 +2397,29 @@ mod tests {
                     MStarParts::from_rows(&ctx, built, &e_matrix, eq1, &coins.alpha).unwrap();
                 let table = parts.table(f);
                 let point: Vec<Ext<4>> = (0..l.ell_pp).map(|_| rng.ext(q)).collect();
+                // Item 210: M* bound to the first k coins from its bound row factors, entry by
+                // entry, against the table bound by `fold`, for every k the row variables allow.
+                let bits = parts.row_bits().min(MAX_DEEP_COINS);
+                assert!(bits >= 1, "n = {n}: rows to bind");
+                let mut folded = table.clone();
+                for k in 1..=bits {
+                    fold(f, f, &mut folded, &point[k - 1]);
+                    let coins = point[..k].iter().map(|a| Coin::new(f, a)).collect();
+                    let bound = MStar::bound(f, parts.clone(), coins);
+                    assert!(matches!(
+                        &bound,
+                        MStar::Bound(.., Some(_))
+                            | MStar::Bound2(.., Some(_))
+                            | MStar::Deep(.., Some(_))
+                    ));
+                    assert_eq!(bound.len(), folded.len());
+                    for (x, want) in folded.iter().enumerate() {
+                        assert_eq!(bound.at(f, x), *want, "n = {n}, {k} coins, entry {x}");
+                    }
+                }
+                // Past the row variables there are no bound row factors.
+                let past = parts.row_bits() + 1;
+                assert!(past > l.ell_pp || parts.bound_rows(f, &point[..past]).is_none());
                 let base =
                     PartyProver::new(&ctx, p, w.clone(), None, g0.clone(), g1.clone()).unwrap();
                 for (mont, plane_share, deep) in [
