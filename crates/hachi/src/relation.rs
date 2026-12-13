@@ -549,11 +549,32 @@ fn weighted_column<'a, const K: usize>(
     sum.finish()
 }
 
+/// The weighted sums of the `columns` columns of `block` ([`weighted_column`]) with each set of
+/// `weights`, column by column on the Rayon pool: the sum of column $j$ with weights $o$ at
+/// index $j \cdot$ `weights.len()` $+ o$.
+fn column_sums<const K: usize>(
+    field: &Fqk<K>,
+    weights: &[Vec<Ext<K>>],
+    d: usize,
+    block: &[Vec<Poly>],
+    columns: usize,
+) -> Vec<Ext<K>> {
+    let mut sums = vec![field.zero(); columns * weights.len()];
+    sums.par_chunks_mut(weights.len().max(1))
+        .enumerate()
+        .for_each(|(j, out)| {
+            for (o, w) in out.iter_mut().zip(weights) {
+                *o = weighted_column(field, w, d, block.iter().map(|row| &row[j]));
+            }
+        });
+    sums
+}
+
 /// The public weights of the linear sumcheck: $m^\ast(u) = \sum_i \widetilde{eq}(\tau_1, i)
 /// M_\alpha(i, u)$ for every column $u$ ($2^{L-\alpha}$ values), and the claimed sum
 /// $\sum_i \widetilde{eq}(\tau_1, i) y_i(\alpha)$. `eq1` holds $\widetilde{eq}(\tau_1, i)$ for the
 /// rows (padded rows have weight but no entries) and `alpha_pows` holds $\alpha^\ell$,
-/// $\ell \le d$.
+/// $\ell \le d$. [`mstar_many`] for one opening.
 ///
 /// # Errors
 /// [`Error::Shape`] for public data of the wrong shape.
@@ -563,8 +584,28 @@ pub fn mstar<const K: usize>(
     eq1: &[Ext<K>],
     alpha_pows: &[Ext<K>],
 ) -> Result<(Vec<Ext<K>>, Ext<K>)> {
+    let mut out = mstar_many(ctx, &[(*public, eq1, alpha_pows)])?;
+    Ok(out.pop().expect("one opening, one result"))
+}
+
+/// [`mstar`] for several openings of one iteration with the same parameters and matrices (item
+/// 202): each takes its own public data, `eq1` and `alpha_pows` from `openings`, and the matrices
+/// of the first opening are read once for all, block by block, each column's entries summed with
+/// every opening's weights in turn. Every opening's weights and sums are formed by the operations
+/// of [`mstar`] on it alone, in the same order, so each result is the one [`mstar`] gives it.
+///
+/// # Errors
+/// [`Error::Shape`] for public data of the wrong shape, or openings of different parameters.
+#[allow(clippy::type_complexity)] // one result per opening
+pub fn mstar_many<const K: usize>(
+    ctx: &Ctx<K>,
+    openings: &[(Public<'_>, &[Ext<K>], &[Ext<K>])],
+) -> Result<Vec<(Vec<Ext<K>>, Ext<K>)>> {
+    let Some((first, ..)) = openings.first() else {
+        return Ok(Vec::new());
+    };
     let field: &Fqk<K> = ctx.field();
-    let p = public.params;
+    let p = first.params;
     let (n_a, n_b, n_d, delta, tau) = (p.n_a, ctx.choices.n_b, ctx.choices.n_d, p.delta, p.tau);
     let rows = Rows::of(ctx);
     let nu = ctx.hiding().map_or(0, |h| h.nu);
@@ -573,104 +614,130 @@ pub fn mstar<const K: usize>(
     let width = p.layout.width(delta);
     let d = ctx.d();
     let rand_rows = if p.layout.masked { n_a } else { 0 };
-    if eq1.len() < p.rows
-        || alpha_pows.len() < d + 1
-        || public.b.len() != chunks
-        || public.c.len() != chunks
-        || public.a.len() != p.layout.chunk_len()
-        || public.d_mat.rows() != n_d
-        || public.b_mat.rows() != n_b
-        || public.a_mat.rows() != n_a
-        || public.v.len() != n_d
-        || public.u.len() != n_b
-        || public.a_rand.len() != rand_rows
-        || public.a_rand.iter().any(|row| row.len() != nu)
-    {
-        return Err(Error::Shape(
-            "the relation's public data does not fit its parameters".into(),
-        ));
-    }
-    let ev = |x: &Poly| eval_poly(field, x, &alpha_pows[..d]);
-    let pow = base_powers(&ctx.ring, ctx.choices.b, delta.max(tau));
-    let mut m = vec![field.zero(); cols.total];
-    // w-hat.
-    let (b_alpha, c_alpha): (Vec<Ext<K>>, Vec<Ext<K>>) = (
-        public.b.iter().map(ev).collect(),
-        public.c.iter().map(ev).collect(),
-    );
-    // The matrices by blocks of columns (`Mat::for_each_block`): every entry adds to its own
-    // column of m, so the order of the blocks does not change the sums; within a block the
-    // columns run in parallel, each over the rows in order.
-    let d_weights = row_weights(field, &eq1[..n_d], &alpha_pows[..d]);
-    public
-        .d_mat
-        .for_each_block(ctx, p.d_cols(), MSTAR_BLOCK_BYTES, |range, block| {
-            m[range].par_iter_mut().enumerate().for_each(|(j, mc)| {
-                let column = block.iter().map(|row| &row[j]);
-                *mc = field.add(mc, &weighted_column(field, &d_weights, d, column));
-            });
-            Ok(())
-        })?;
-    for (i, (bi, ci)) in b_alpha.iter().zip(&c_alpha).enumerate() {
-        let claim = field.mul(&eq1[rows.claim], bi);
-        let fold = field.mul(&eq1[rows.fold], ci);
-        let both = field.add(&claim, &fold);
-        for (k, pk) in pow[..delta].iter().enumerate() {
-            let col = i * delta + k;
-            m[col] = field.add(&m[col], &field.scale(&both, *pk));
+    for (public, eq1, alpha_pows) in openings {
+        if public.params != p
+            || eq1.len() < p.rows
+            || alpha_pows.len() < d + 1
+            || public.b.len() != chunks
+            || public.c.len() != chunks
+            || public.a.len() != p.layout.chunk_len()
+            || public.d_mat.rows() != n_d
+            || public.b_mat.rows() != n_b
+            || public.a_mat.rows() != n_a
+            || public.v.len() != n_d
+            || public.u.len() != n_b
+            || public.a_rand.len() != rand_rows
+            || public.a_rand.iter().any(|row| row.len() != nu)
+        {
+            return Err(Error::Shape(
+                "the relation's public data does not fit its parameters".into(),
+            ));
         }
     }
-    // w0-hat (row 4) and t0-hat (rows 5), at a masked level.
-    if p.layout.masked {
-        for (k, pk) in pow[..delta].iter().enumerate() {
-            let c = cols.w0 + k;
-            m[c] = field.add(&m[c], &field.scale(&eq1[rows.fold], *pk));
-            for i in 0..n_a {
-                let c = cols.t0 + i * delta + k;
-                m[c] = field.add(&m[c], &field.scale(&eq1[rows.a_rows + i], *pk));
+    let count = openings.len();
+    let pow = base_powers(&ctx.ring, ctx.choices.b, delta.max(tau));
+    let ev = |x: &Poly, alpha_pows: &[Ext<K>]| eval_poly(field, x, &alpha_pows[..d]);
+    let mut ms: Vec<Vec<Ext<K>>> = openings
+        .iter()
+        .map(|_| vec![field.zero(); cols.total])
+        .collect();
+    // w-hat.
+    let alphas: Vec<(Vec<Ext<K>>, Vec<Ext<K>>)> = openings
+        .iter()
+        .map(|(public, _, alpha_pows)| {
+            (
+                public.b.iter().map(|x| ev(x, alpha_pows)).collect(),
+                public.c.iter().map(|x| ev(x, alpha_pows)).collect(),
+            )
+        })
+        .collect();
+    // The matrices by blocks of columns (`Mat::for_each_block`): every entry adds to its own
+    // column of m, so the order of the blocks does not change the sums; within a block the
+    // columns run in parallel, each over the rows in order and over the openings in turn.
+    let weights_of = |range: Range<usize>| -> Vec<Vec<Ext<K>>> {
+        openings
+            .iter()
+            .map(|(_, eq1, alpha_pows)| row_weights(field, &eq1[range.clone()], &alpha_pows[..d]))
+            .collect()
+    };
+    let d_weights = weights_of(0..n_d);
+    first
+        .d_mat
+        .for_each_block(ctx, p.d_cols(), MSTAR_BLOCK_BYTES, |range, block| {
+            let sums = column_sums(field, &d_weights, d, block, range.len());
+            for (m, o) in ms.iter_mut().zip(0..) {
+                for (mc, column) in m[range.clone()].iter_mut().zip(sums.chunks_exact(count)) {
+                    *mc = field.add(mc, &column[o]);
+                }
+            }
+            Ok(())
+        })?;
+    for (((m, (_, eq1, _)), (b_alpha, c_alpha)), _) in
+        ms.iter_mut().zip(openings).zip(&alphas).zip(0..)
+    {
+        for (i, (bi, ci)) in b_alpha.iter().zip(c_alpha).enumerate() {
+            let claim = field.mul(&eq1[rows.claim], bi);
+            let fold = field.mul(&eq1[rows.fold], ci);
+            let both = field.add(&claim, &fold);
+            for (k, pk) in pow[..delta].iter().enumerate() {
+                let col = i * delta + k;
+                m[col] = field.add(&m[col], &field.scale(&both, *pk));
+            }
+        }
+        // w0-hat (row 4) and t0-hat (rows 5), at a masked level.
+        if p.layout.masked {
+            for (k, pk) in pow[..delta].iter().enumerate() {
+                let c = cols.w0 + k;
+                m[c] = field.add(&m[c], &field.scale(&eq1[rows.fold], *pk));
+                for i in 0..n_a {
+                    let c = cols.t0 + i * delta + k;
+                    m[c] = field.add(&m[c], &field.scale(&eq1[rows.a_rows + i], *pk));
+                }
             }
         }
     }
     // t-hat.
-    let b_weights = row_weights(field, &eq1[n_d..n_d + n_b], &alpha_pows[..d]);
-    public.b_mat.for_each_block(
+    let b_weights = weights_of(n_d..n_d + n_b);
+    first.b_mat.for_each_block(
         ctx,
         chunks * n_a * delta,
         MSTAR_BLOCK_BYTES,
         |range, block| {
-            m[cols.t + range.start..cols.t + range.end]
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(j, mc)| {
-                    let column = block.iter().map(|row| &row[j]);
-                    *mc = field.add(mc, &weighted_column(field, &b_weights, d, column));
-                });
+            let sums = column_sums(field, &b_weights, d, block, range.len());
+            for (m, o) in ms.iter_mut().zip(0..) {
+                let part = &mut m[cols.t + range.start..cols.t + range.end];
+                for (mc, column) in part.iter_mut().zip(sums.chunks_exact(count)) {
+                    *mc = field.add(mc, &column[o]);
+                }
+            }
             Ok(())
         },
     )?;
-    for (j, cj) in c_alpha.iter().enumerate() {
-        for i in 0..n_a {
-            let weight = field.mul(&eq1[rows.a_rows + i], cj);
-            for (k, pk) in pow[..delta].iter().enumerate() {
-                let c = cols.t + j * n_a * delta + i * delta + k;
-                m[c] = field.add(&m[c], &field.scale(&weight, *pk));
+    for ((m, (_, eq1, _)), (_, c_alpha)) in ms.iter_mut().zip(openings).zip(&alphas) {
+        for (j, cj) in c_alpha.iter().enumerate() {
+            for i in 0..n_a {
+                let weight = field.mul(&eq1[rows.a_rows + i], cj);
+                for (k, pk) in pow[..delta].iter().enumerate() {
+                    let c = cols.t + j * n_a * delta + i * delta + k;
+                    m[c] = field.add(&m[c], &field.scale(&weight, *pk));
+                }
             }
         }
     }
     // z-hat, column x of A with the block that holds it.
-    let a_alpha: Vec<Ext<K>> = public.a.iter().map(ev).collect();
-    let a_weights = row_weights(
-        field,
-        &eq1[rows.a_rows..rows.a_rows + n_a],
-        &alpha_pows[..d],
-    );
-    public
+    let a_alphas: Vec<Vec<Ext<K>>> = openings
+        .iter()
+        .map(|(public, _, alpha_pows)| public.a.iter().map(|x| ev(x, alpha_pows)).collect())
+        .collect();
+    let a_weights = weights_of(rows.a_rows..rows.a_rows + n_a);
+    first
         .a_mat
         .for_each_block(ctx, width, MSTAR_BLOCK_BYTES, |range, block| {
-            // Column x's tau entries of m, the columns in parallel.
+            // Column x's tau entries of each m, the columns in parallel.
             let start = range.start;
-            m[cols.z + range.start * tau..cols.z + range.end * tau]
-                .par_chunks_mut(tau)
+            let mut entries = vec![field.zero(); range.len() * count * tau];
+            entries
+                .par_chunks_mut(count * tau)
                 .enumerate()
                 .for_each(|(offset, out)| {
                     let x = start + offset;
@@ -679,47 +746,62 @@ pub fn mstar<const K: usize>(
                     } else {
                         (x, 1)
                     };
-                    let base = field.scale(&field.mul(&eq1[rows.fold], &a_alpha[j]), g);
-                    let column = block.iter().map(|row| &row[offset]);
-                    let base = field.add(&base, &weighted_column(field, &a_weights, d, column));
-                    let neg = field.neg(&base);
-                    for (o, pt) in out.iter_mut().zip(&pow[..tau]) {
-                        *o = field.scale(&neg, *pt);
+                    let each = openings.iter().zip(&a_alphas).zip(&a_weights);
+                    for ((((_, eq1, _), a_alpha), weights), out) in each.zip(out.chunks_mut(tau)) {
+                        let base = field.scale(&field.mul(&eq1[rows.fold], &a_alpha[j]), g);
+                        let column = block.iter().map(|row| &row[offset]);
+                        let base = field.add(&base, &weighted_column(field, weights, d, column));
+                        let neg = field.neg(&base);
+                        for (o, pt) in out.iter_mut().zip(&pow[..tau]) {
+                            *o = field.scale(&neg, *pt);
+                        }
                     }
                 });
+            for (m, o) in ms.iter_mut().zip(0..) {
+                let part = &mut m[cols.z + range.start * tau..cols.z + range.end * tau];
+                for (out, column) in part.chunks_mut(tau).zip(entries.chunks_exact(count * tau)) {
+                    out.copy_from_slice(&column[o * tau..][..tau]);
+                }
+            }
             Ok(())
         })?;
-    // z_varrho-hat (rows 5, -A'), digit t weighted by b^t.
-    for (i, row) in public.a_rand.iter().enumerate() {
-        let mut entries: Vec<(usize, Ext<K>)> =
-            row.iter().enumerate().map(|(x, m)| (x, ev(m))).collect();
-        entries.push((nu + i, field.one()));
-        for (x, e) in entries {
-            let weight = field.neg(&field.mul(&eq1[rows.a_rows + i], &e));
-            for (t, pt) in pow[..tau].iter().enumerate() {
-                let c = cols.r + x * tau + t;
-                m[c] = field.add(&m[c], &field.scale(&weight, *pt));
+    let mut results = Vec::with_capacity(openings.len());
+    for (m, (public, eq1, alpha_pows)) in ms.into_iter().zip(openings) {
+        let mut m = m;
+        let ev = |x: &Poly| ev(x, alpha_pows);
+        // z_varrho-hat (rows 5, -A'), digit t weighted by b^t.
+        for (i, row) in public.a_rand.iter().enumerate() {
+            let mut entries: Vec<(usize, Ext<K>)> =
+                row.iter().enumerate().map(|(x, m)| (x, ev(m))).collect();
+            entries.push((nu + i, field.one()));
+            for (x, e) in entries {
+                let weight = field.neg(&field.mul(&eq1[rows.a_rows + i], &e));
+                for (t, pt) in pow[..tau].iter().enumerate() {
+                    let c = cols.r + x * tau + t;
+                    m[c] = field.add(&m[c], &field.scale(&weight, *pt));
+                }
             }
         }
-    }
-    // q-hat: -(alpha^d + 1) b^k in the row's own columns.
-    let wrap = field.add(&alpha_pows[d], &field.one());
-    for (r, e) in eq1[..p.rows].iter().enumerate() {
-        let weight = field.neg(&field.mul(e, &wrap));
-        for (k, pk) in pow[..delta].iter().enumerate() {
-            m[cols.q + r * delta + k] = field.scale(&weight, *pk);
+        // q-hat: -(alpha^d + 1) b^k in the row's own columns.
+        let wrap = field.add(&alpha_pows[d], &field.one());
+        for (r, e) in eq1[..p.rows].iter().enumerate() {
+            let weight = field.neg(&field.mul(e, &wrap));
+            for (k, pk) in pow[..delta].iter().enumerate() {
+                m[cols.q + r * delta + k] = field.scale(&weight, *pk);
+            }
         }
+        // The claimed sum.
+        let mut sum = field.zero();
+        for (r, v) in public.v.iter().enumerate() {
+            sum = field.add(&sum, &field.mul(&eq1[r], &ev(v)));
+        }
+        for (r, u) in public.u.iter().enumerate() {
+            sum = field.add(&sum, &field.mul(&eq1[n_d + r], &ev(u)));
+        }
+        sum = field.add(&sum, &field.mul(&eq1[rows.claim], &ev(public.target)));
+        results.push((m, sum));
     }
-    // The claimed sum.
-    let mut sum = field.zero();
-    for (r, v) in public.v.iter().enumerate() {
-        sum = field.add(&sum, &field.mul(&eq1[r], &ev(v)));
-    }
-    for (r, u) in public.u.iter().enumerate() {
-        sum = field.add(&sum, &field.mul(&eq1[n_d + r], &ev(u)));
-    }
-    sum = field.add(&sum, &field.mul(&eq1[rows.claim], &ev(public.target)));
-    Ok((m, sum))
+    Ok(results)
 }
 
 #[cfg(test)]

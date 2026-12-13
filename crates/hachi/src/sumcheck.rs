@@ -1473,6 +1473,37 @@ pub fn verify<const K: usize>(
     claim_alpha: Ext<K>,
     fs: &mut Fs,
 ) -> core::result::Result<Reduced<K>, VerifyError> {
+    let mut first = None;
+    let reduced = verify_deferring(field, digits, rounds, expected_rounds, &mut first, fs);
+    // Round 1's linear check comes before everything after it.
+    if first.is_some_and(|sum| sum != field.reduce(&claim_alpha)) {
+        return Err(VerifyError::Check("linear sumcheck, round 1".into()));
+    }
+    let (point, claim0, last) = reduced?;
+    Ok(Reduced {
+        point,
+        claim0,
+        claim_alpha: last.unwrap_or(claim_alpha),
+    })
+}
+
+/// [`verify`] without the claimed sum of the linear sumcheck, which only round 1's check reads
+/// (every later claim is the previous round's polynomial at its coin): its sum $h_\alpha(0) +
+/// h_\alpha(1)$ goes to `first` where that check would be made, and the caller makes it (item
+/// 202). Returns the point, the range claim and the linear claim at the point, `None` without
+/// rounds (the claimed sum itself).
+///
+/// # Errors
+/// As [`verify`], without round 1's linear check.
+#[allow(clippy::type_complexity)] // the point and the two final claims
+pub(crate) fn verify_deferring<const K: usize>(
+    field: &Fqk<K>,
+    digits: usize,
+    rounds: &[RoundMessage<K>],
+    expected_rounds: usize,
+    first: &mut Option<Ext<K>>,
+    fs: &mut Fs,
+) -> core::result::Result<(Vec<Ext<K>>, Ext<K>, Option<Ext<K>>), VerifyError> {
     if rounds.len() != expected_rounds {
         return Err(VerifyError::Malformed(format!(
             "{} sumcheck rounds, {expected_rounds} expected",
@@ -1481,7 +1512,7 @@ pub fn verify<const K: usize>(
     }
     let deg0 = digits + 1;
     let mut claim0 = field.zero();
-    let mut claim_a = claim_alpha;
+    let mut claim_a: Option<Ext<K>> = None;
     let mut point = Vec::with_capacity(rounds.len());
     for (i, msg) in rounds.iter().enumerate() {
         if msg.h0.len() != deg0 + 1 || msg.h_alpha.len() != 3 {
@@ -1499,24 +1530,26 @@ pub fn verify<const K: usize>(
                 i + 1
             )));
         }
-        if field.add(&msg.h_alpha[0], &msg.h_alpha[1]) != field.reduce(&claim_a) {
-            return Err(VerifyError::Check(format!(
-                "linear sumcheck, round {}",
-                i + 1
-            )));
+        let sum = field.add(&msg.h_alpha[0], &msg.h_alpha[1]);
+        match &claim_a {
+            None => *first = Some(sum),
+            Some(claim) => {
+                if sum != field.reduce(claim) {
+                    return Err(VerifyError::Check(format!(
+                        "linear sumcheck, round {}",
+                        i + 1
+                    )));
+                }
+            }
         }
         fs.exts(LABEL_H0, &msg.h0);
         fs.exts(LABEL_HA, &msg.h_alpha);
         let r = fs.field_coins::<K>(LABEL_ROUND, field.modulus(), 1)?[0];
         claim0 = interpolate(field, &msg.h0, &r);
-        claim_a = interpolate(field, &msg.h_alpha, &r);
+        claim_a = Some(interpolate(field, &msg.h_alpha, &r));
         point.push(r);
     }
-    Ok(Reduced {
-        point,
-        claim0,
-        claim_alpha: claim_a,
-    })
+    Ok((point, claim0, claim_a))
 }
 
 #[cfg(test)]

@@ -57,7 +57,10 @@
 use crate::error::Error;
 use hachi::pcs::ExtSource;
 use hachi::tail::{Deferred, DeferredClaim, batch_context};
-use hachi::{Commitment, HachiChoices, HachiPcs, Hiding, Proof, Schedule, State, Tail, TailMode};
+use hachi::{
+    BatchOpening, Commitment, HachiChoices, HachiPcs, Hiding, Proof, Schedule, State, Tail,
+    TailMode,
+};
 use hachi_co_core::base_pcs::{
     LiftedCoeffs, OpeningKind, OpeningWords, PartedCoeffs, check_opening_words,
 };
@@ -370,6 +373,39 @@ impl<const K: usize> HachiBase<K> {
     }
 }
 
+/// `opening` with its decoded commitment and proof, as Hachi's batched verifier takes it
+/// ([`HachiPcs::verify_batch`]).
+fn batch_opening<'c, const K: usize>(
+    opening: &OpeningWords<'c, K>,
+    commitment: &'c Commitment,
+    proof: &'c Proof<K>,
+) -> BatchOpening<'c, K> {
+    let (value, context) = (opening.value, opening.context);
+    match opening.kind {
+        OpeningKind::Multilinear(point) => BatchOpening::Multilinear {
+            commitment,
+            point,
+            value,
+            proof,
+            context,
+        },
+        OpeningKind::MultilinearExt(point) => BatchOpening::MultilinearExt {
+            commitment,
+            point,
+            value,
+            proof,
+            context,
+        },
+        OpeningKind::InnerProduct(weights) => BatchOpening::InnerProduct {
+            commitment,
+            weights,
+            value,
+            proof,
+            context,
+        },
+    }
+}
+
 /// The number of coefficients of a blinder of degree `degree` at the layout `layout`: $1 + \ell''
 /// d\_b$.
 ///
@@ -454,6 +490,76 @@ fn lifted_shape<const K: usize>(coeffs: &LiftedCoeffs<K>) -> hachi_co_core::Resu
         });
     }
     Ok((coeffs.len().trailing_zeros() as usize, coeffs.fingerprint()))
+}
+
+impl<const K: usize> HachiBase<K> {
+    /// The commitment and the proof of `opening`, decoded as [`check_opening_words`] decodes them.
+    fn decode_opening(
+        &self,
+        opening: &OpeningWords<'_, K>,
+    ) -> core::result::Result<(Commitment, Proof<K>), String> {
+        let com = self
+            .commitment_from_words(opening.commitment)
+            .map_err(|e| format!("the commitment does not decode: {e}"))?;
+        let proof = self
+            .proof_from_words(opening.proof)
+            .map_err(|e| format!("the proof does not decode: {e}"))?;
+        Ok((com, proof))
+    }
+
+    /// The commitment and the proof of `opening`, decoded as [`HachiBase::deferred_claim`]
+    /// decodes them.
+    fn decode_opening_hachi(
+        &self,
+        opening: &OpeningWords<'_, K>,
+    ) -> core::result::Result<(Commitment, Proof<K>), String> {
+        let com = self
+            .pcs
+            .commitment_from_words(opening.commitment)
+            .map_err(|e| format!("the commitment does not decode: Hachi: {e}"))?;
+        let proof = self
+            .pcs
+            .proof_from_words(opening.proof)
+            .map_err(|e| format!("the proof does not decode: Hachi: {e}"))?;
+        Ok((com, proof))
+    }
+
+    /// The verdicts of a party's three openings with a tail, from their claims (or the reasons
+    /// they have none): [`BasePcs::verify_openings`] after [`HachiBase::deferred_claim`].
+    fn tail_verdicts(
+        &self,
+        tail: &Arc<dyn Tail<K>>,
+        claims: [core::result::Result<DeferredClaim<K>, String>; 3],
+    ) -> [core::result::Result<(), String>; 3] {
+        let names = ["the share polynomial", "g0", "g1"];
+        if let Some((i, Err(e))) = claims.iter().enumerate().find(|(_, c)| c.is_err()) {
+            let reason = format!(
+                "Hachi: the party's tail proof is not checked, as the opening of {} is rejected: {e}",
+                names[i]
+            );
+            return core::array::from_fn(|j| match &claims[j] {
+                Err(own) => Err(own.clone()),
+                Ok(_) => Err(reason.clone()),
+            });
+        }
+        let claims: Vec<DeferredClaim<K>> = claims.into_iter().filter_map(Result::ok).collect();
+        let verdict = (|| {
+            if !claims[1].carried.is_empty() || !claims[2].carried.is_empty() {
+                return Err(
+                    "Hachi: only the share polynomial's opening carries a tail proof".into(),
+                );
+            }
+            let vars: Vec<usize> = claims.iter().map(|c| c.vars).collect();
+            if claims[0].carried.len() != tail.proof_words(&vars) {
+                return Err("Hachi: the party's tail proof does not have its length".into());
+            }
+            let contexts: Vec<[u8; 32]> = claims.iter().map(|c| c.context).collect();
+            let checked: Vec<_> = claims.iter().map(DeferredClaim::claim).collect();
+            tail.verify(&checked, &claims[0].carried, &batch_context(&contexts))
+                .map_err(|e| format!("Hachi: the party's tail proof: {e}"))
+        })();
+        [verdict.clone(), verdict.clone(), verdict]
+    }
 }
 
 impl<const K: usize> BasePcs<K> for HachiBase<K> {
@@ -841,34 +947,82 @@ impl<const K: usize> BasePcs<K> for HachiBase<K> {
             return openings.map(|opening| check_opening_words(self, &opening));
         };
         let claims = openings.map(|opening| self.deferred_claim(&opening));
-        let names = ["the share polynomial", "g0", "g1"];
-        if let Some((i, Err(e))) = claims.iter().enumerate().find(|(_, c)| c.is_err()) {
-            let reason = format!(
-                "Hachi: the party's tail proof is not checked, as the opening of {} is rejected: {e}",
-                names[i]
-            );
-            return core::array::from_fn(|j| match &claims[j] {
-                Err(own) => Err(own.clone()),
-                Ok(_) => Err(reason.clone()),
-            });
+        self.tail_verdicts(tail, claims)
+    }
+
+    /// The openings of every party, those of each kind verified together across the parties
+    /// ([`HachiPcs::verify_batch`], item 202: the $n$ openings of a chain read Hachi's public
+    /// matrices once per iteration, expanded block by block, not kept): the verdicts of
+    /// [`BasePcs::verify_openings`], since each opening's result is that of its verify method.
+    fn verify_all_openings(
+        &self,
+        parties: Vec<[OpeningWords<'_, K>; 3]>,
+    ) -> Vec<[core::result::Result<(), String>; 3]> {
+        let tail = self.tail();
+        // Decoded as `check_opening_words`, or as `deferred_claim` with a tail.
+        let decoded: Vec<[core::result::Result<(Commitment, Proof<K>), String>; 3]> = parties
+            .iter()
+            .map(|openings| {
+                openings.each_ref().map(|opening| match tail {
+                    None => self.decode_opening(opening),
+                    Some(_) => self.decode_opening_hachi(opening),
+                })
+            })
+            .collect();
+        let mut claims: Vec<[Option<core::result::Result<DeferredClaim<K>, String>>; 3]> =
+            parties.iter().map(|_| [None, None, None]).collect();
+        let mut verdicts: Vec<[Option<core::result::Result<(), String>>; 3]> =
+            parties.iter().map(|_| [None, None, None]).collect();
+        // Every decoded opening in one batch, so that the openings of every kind with one
+        // iteration and parameters share the pass over its matrices.
+        let mut owners = Vec::with_capacity(3 * parties.len());
+        let mut batch = Vec::with_capacity(3 * parties.len());
+        for (p, (openings, decoded)) in parties.iter().zip(&decoded).enumerate() {
+            for (slot, (opening, decoded)) in openings.iter().zip(decoded).enumerate() {
+                match decoded {
+                    Ok((com, proof)) => {
+                        owners.push((p, slot));
+                        batch.push(batch_opening(opening, com, proof));
+                    }
+                    Err(e) => match tail {
+                        None => verdicts[p][slot] = Some(Err(e.clone())),
+                        Some(_) => claims[p][slot] = Some(Err(e.clone())),
+                    },
+                }
+            }
         }
-        let claims: Vec<DeferredClaim<K>> = claims.into_iter().filter_map(Result::ok).collect();
-        let verdict = (|| {
-            if !claims[1].carried.is_empty() || !claims[2].carried.is_empty() {
-                return Err(
-                    "Hachi: only the share polynomial's opening carries a tail proof".into(),
-                );
+        match tail {
+            None => {
+                for (((p, slot), opening), result) in owners
+                    .into_iter()
+                    .zip(&batch)
+                    .zip(self.pcs.verify_batch(&batch))
+                {
+                    verdicts[p][slot] = Some(result.map_err(|e| match opening {
+                        BatchOpening::MultilinearExt { .. } => e.to_string(),
+                        _ => format!("Hachi: {e}"),
+                    }));
+                }
             }
-            let vars: Vec<usize> = claims.iter().map(|c| c.vars).collect();
-            if claims[0].carried.len() != tail.proof_words(&vars) {
-                return Err("Hachi: the party's tail proof does not have its length".into());
+            Some(_) => {
+                for ((p, slot), result) in owners
+                    .into_iter()
+                    .zip(self.pcs.verify_batch_deferred(&batch))
+                {
+                    claims[p][slot] = Some(result.map_err(|e| format!("Hachi: {e}")));
+                }
             }
-            let contexts: Vec<[u8; 32]> = claims.iter().map(|c| c.context).collect();
-            let checked: Vec<_> = claims.iter().map(DeferredClaim::claim).collect();
-            tail.verify(&checked, &claims[0].carried, &batch_context(&contexts))
-                .map_err(|e| format!("Hachi: the party's tail proof: {e}"))
-        })();
-        [verdict.clone(), verdict.clone(), verdict]
+        }
+        match tail {
+            None => verdicts
+                .into_iter()
+                .map(|v| v.map(|v| v.expect("every opening has a verdict")))
+                .collect(),
+            Some(tail) => claims
+                .into_iter()
+                .map(|c| self.tail_verdicts(tail, c.map(|c| c.expect("every opening has a claim"))))
+                .collect(),
+        }
     }
 
     /// The openings of a proof share Hachi's public matrices: the $n$ openings of each chain read

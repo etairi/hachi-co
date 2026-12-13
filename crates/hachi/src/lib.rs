@@ -82,5 +82,5 @@ pub mod tail;
 
 pub use error::{Error, Result, VerifyError};
 pub use params::{HachiChoices, Hiding, Layout, Schedule};
-pub use pcs::{Commitment, FinalWitness, HachiPcs, Proof, State, VERSION};
+pub use pcs::{BatchOpening, Commitment, FinalWitness, HachiPcs, Proof, State, VERSION};
 pub use tail::{Tail, TailMode};

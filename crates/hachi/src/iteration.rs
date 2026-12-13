@@ -54,7 +54,7 @@ use crate::error::VerifyError;
 use crate::fs::Fs;
 use crate::mle::{eq_eval, eq_table, mle_eval, powers};
 use crate::params::{IterParams, Layout};
-use crate::relation::{Masked, Mat, Part, Public, mstar, next_table_parts, quotients};
+use crate::relation::{Masked, Mat, Part, Public, mstar, mstar_many, next_table_parts, quotients};
 use crate::sumcheck::{self, RoundMessage, Tensor, range_poly};
 use crate::table::{DigitTable, ResidueTable};
 use crate::tail::{Tail, TailOpening, check_words};
@@ -1590,6 +1590,31 @@ pub fn verify_tail<const K: usize>(
     tail_words: Option<usize>,
     fs: &mut Fs,
 ) -> core::result::Result<Reduced<K>, VerifyError> {
+    verify_tail_with(
+        ctx, index, params, commitment, claim, proof, last, tail_words, fs, None,
+    )
+}
+
+/// [`verify_tail`], with the checks that read $M^\ast$ left to `jobs` if it is given
+/// ([`SumcheckJob`]): the caller then makes them ([`check_jobs`]), after this iteration's other
+/// checks and before nothing that this iteration does after them. Without `jobs` they are made
+/// here, in their place.
+///
+/// # Errors
+/// As [`verify`], without the checks left to `jobs`.
+#[allow(clippy::too_many_arguments)] // the inputs of verify_tail and the jobs
+pub(crate) fn verify_tail_with<const K: usize>(
+    ctx: &Ctx<K>,
+    index: usize,
+    params: &IterParams,
+    commitment: &[Poly],
+    claim: &Claim,
+    proof: &IterationProof<K>,
+    last: bool,
+    tail_words: Option<usize>,
+    fs: &mut Fs,
+    jobs: Option<&mut Vec<SumcheckJob<K>>>,
+) -> core::result::Result<Reduced<K>, VerifyError> {
     check_polys(ctx, "v", &proof.v, ctx.choices.n_d)?;
     match (&proof.tail_commitment, tail_words.filter(|_| last)) {
         (Some(words), Some(expected)) => {
@@ -1632,7 +1657,7 @@ pub fn verify_tail<const K: usize>(
         check_exts(ctx, &what, &round.h0, round.h0.len())?;
         check_exts(ctx, &what, &round.h_alpha, round.h_alpha.len())?;
     }
-    let (point, value) = verify_sumcheck(ctx, index, params, commitment, claim, proof, fs)?;
+    let (point, value) = verify_sumcheck(ctx, index, params, commitment, claim, proof, fs, jobs)?;
     match &proof.next_target {
         Some(target) => Ok(Reduced::Claim(reduce_verify(
             ctx, params, target, &point, value, fs,
@@ -1647,8 +1672,15 @@ pub fn verify_tail<const K: usize>(
 /// $\mathbf a$ and $y = \tilde w(\mathbf a) =$ `proof.final_eval`, which it checks against both
 /// final claims and then absorbs. Shared by [`verify`] and the reduction tests.
 ///
+/// The public weights $m^\ast$ and the claimed sum enter only two checks, round 1's of the linear
+/// sumcheck and its final value: everything else, the coins and the point included, comes from
+/// the transcript and the proof. So the two checks are recorded in a [`SumcheckJob`] where they
+/// are made, the job goes to `jobs` if it is given (item 202), and otherwise it is checked here
+/// before this iteration's result: the first failing check is the one it fails at in either case.
+///
 /// # Errors
 /// [`VerifyError::Check`] if a sumcheck's final value is wrong; arithmetic errors.
+#[allow(clippy::too_many_arguments)] // the iteration's inputs and the jobs
 fn verify_sumcheck<const K: usize>(
     ctx: &Ctx<K>,
     index: usize,
@@ -1657,10 +1689,10 @@ fn verify_sumcheck<const K: usize>(
     claim: &Claim,
     proof: &IterationProof<K>,
     fs: &mut Fs,
+    jobs: Option<&mut Vec<SumcheckJob<K>>>,
 ) -> core::result::Result<(Vec<Ext<K>>, Ext<K>), VerifyError> {
     let (ring, field, d) = (&ctx.ring, ctx.field(), ctx.d());
     let layout = &params.layout;
-    let (delta, n_a) = (params.delta, params.n_a);
     fs.polys(LABEL_V, &proof.v);
     let c: Vec<Poly> = fs
         .challenges(LABEL_C, layout.chunks(), d, ctx.choices.omega)?
@@ -1678,59 +1710,191 @@ fn verify_sumcheck<const K: usize>(
         &coins[1..=params.table_vars],
         &coins[1 + params.table_vars..],
     );
-    // The verifier's matrices, from its cache when it checks several openings
-    // (`Ctx::cache_matrices`).
-    let d_mat = ctx.matrix_shared(b"D", index, ctx.choices.n_d, params.d_cols())?;
-    let b_mat = ctx.matrix_shared(b"B", index, ctx.choices.n_b, layout.chunks() * n_a * delta)?;
-    let a_mat = ctx.matrix_shared(b"A", index, n_a, layout.width(delta))?;
-    let a_rand = rand_matrix(ctx, params)?;
-    let public = Public {
-        params,
-        b: &claim.b,
-        a: &claim.a,
-        target: &claim.target,
-        c: &c,
-        d_mat: Mat::Held(&d_mat),
-        b_mat: Mat::Held(&b_mat),
-        a_mat: Mat::Held(&a_mat),
-        a_rand: &a_rand,
-        v: &proof.v,
-        u: commitment,
+    let mut job = SumcheckJob {
+        index,
+        params: *params,
+        b: claim.b.clone(),
+        a: claim.a.clone(),
+        target: claim.target.clone(),
+        c,
+        v: proof.v.clone(),
+        u: commitment.to_vec(),
+        alpha_pows: powers(field, &alpha, d + 1),
+        tau1: tau1.to_vec(),
+        first: None,
+        last: None,
     };
-    let alpha_pows = powers(field, &alpha, d + 1);
-    let (m, sum) = mstar(ctx, &public, &eq_table(field, tau1), &alpha_pows)?;
-    let digits = digit_residues(ctx);
-    let reduced = sumcheck::verify(
-        field,
-        digits.len(),
-        &proof.rounds,
-        params.table_vars,
-        sum,
-        fs,
-    )?;
-    let point = reduced.point;
-    let y = proof.final_eval;
-    let expected0 = field.mul(
-        &eq_eval(field, tau0, &point),
-        &range_poly(field, &digits, &y),
-    );
-    if reduced.claim0 != expected0 {
-        return Err(VerifyError::Check(
-            "the range sumcheck's final value".into(),
-        ));
+    let result = (|| {
+        let digits = digit_residues(ctx);
+        let (point, claim0, claim_alpha) = sumcheck::verify_deferring(
+            field,
+            digits.len(),
+            &proof.rounds,
+            params.table_vars,
+            &mut job.first,
+            fs,
+        )?;
+        let y = proof.final_eval;
+        let expected0 = field.mul(
+            &eq_eval(field, tau0, &point),
+            &range_poly(field, &digits, &y),
+        );
+        if claim0 != expected0 {
+            return Err(VerifyError::Check(
+                "the range sumcheck's final value".into(),
+            ));
+        }
+        job.last = Some((claim_alpha, y, point.clone()));
+        fs.exts(LABEL_FINAL, &[y]);
+        Ok((point, y))
+    })();
+    match jobs {
+        Some(jobs) => jobs.push(job),
+        None => {
+            if let Some(Err(e)) = check_jobs(ctx, core::slice::from_ref(&job)).pop() {
+                return Err(e);
+            }
+        }
     }
-    let split_l = params.table_vars - ctx.alpha();
-    let g_at = field.mul(
-        &mle_eval(field, &m, &point[..split_l]),
-        &mle_eval(field, &alpha_pows[..d], &point[split_l..]),
-    );
-    if reduced.claim_alpha != field.mul(&y, &g_at) {
-        return Err(VerifyError::Check(
-            "the linear sumcheck's final value".into(),
-        ));
+    result
+}
+
+/// The checks of one iteration that read $m^\ast$ and the claimed sum (item 202), as
+/// [`verify_sumcheck`] records them: the public data of the iteration's relation, the coins that
+/// $m^\ast$ is formed with, round 1's linear sum if the verifier reached that check, and the final
+/// linear claim with $y$ and the point if it reached that one (the claim `None` without rounds,
+/// the claimed sum itself).
+#[derive(Clone, Debug)]
+pub(crate) struct SumcheckJob<const K: usize> {
+    index: usize,
+    params: IterParams,
+    b: Vec<Poly>,
+    a: Vec<Poly>,
+    target: Poly,
+    c: Vec<Poly>,
+    v: Vec<Poly>,
+    u: Vec<Poly>,
+    alpha_pows: Vec<Ext<K>>,
+    tau1: Vec<Ext<K>>,
+    first: Option<Ext<K>>,
+    #[allow(clippy::type_complexity)] // the claim, y and the point
+    last: Option<(Option<Ext<K>>, Ext<K>, Vec<Ext<K>>)>,
+}
+
+/// The verdicts of `jobs`, in order: round 1's linear check, then the final linear check, each if
+/// the job recorded it. The jobs of one iteration and parameters take one pass over the matrices
+/// ([`mstar_many`]): from the cache while [`Ctx::cache_matrices`] is on, else expanded block by
+/// block, so that no matrix is held whole.
+pub(crate) fn check_jobs<const K: usize>(
+    ctx: &Ctx<K>,
+    jobs: &[SumcheckJob<K>],
+) -> Vec<core::result::Result<(), VerifyError>> {
+    let field = ctx.field();
+    let d = ctx.d();
+    let mut verdicts: Vec<Option<core::result::Result<(), VerifyError>>> =
+        jobs.iter().map(|_| None).collect();
+    for (i, job) in jobs.iter().enumerate() {
+        if verdicts[i].is_some() {
+            continue;
+        }
+        let group: Vec<usize> = (i..jobs.len())
+            .filter(|&k| jobs[k].index == job.index && jobs[k].params == job.params)
+            .collect();
+        let sums = (|| -> Result<Vec<(Vec<Ext<K>>, Ext<K>)>> {
+            let params = &job.params;
+            let layout = &params.layout;
+            let (n_a, delta) = (params.n_a, params.delta);
+            let shapes: [(&'static [u8], usize, usize); 3] = [
+                (b"D", ctx.choices.n_d, params.d_cols()),
+                (b"B", ctx.choices.n_b, layout.chunks() * n_a * delta),
+                (b"A", n_a, layout.width(delta)),
+            ];
+            let held: Vec<_> = if ctx.caching_matrices() {
+                shapes
+                    .iter()
+                    .map(|(kind, rows, cols)| ctx.matrix_shared(kind, job.index, *rows, *cols))
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            let mats: Vec<Mat<'_>> = shapes
+                .iter()
+                .enumerate()
+                .map(|(k, (kind, rows, cols))| match held.get(k) {
+                    Some(m) => Mat::Held(m.as_slice()),
+                    None => Mat::Expanded {
+                        kind,
+                        iteration: job.index,
+                        rows: *rows,
+                        cols: *cols,
+                    },
+                })
+                .collect();
+            let a_rand = rand_matrix(ctx, params)?;
+            let eq1: Vec<Vec<Ext<K>>> = group
+                .iter()
+                .map(|&k| eq_table(field, &jobs[k].tau1))
+                .collect();
+            let openings: Vec<(Public<'_>, &[Ext<K>], &[Ext<K>])> = group
+                .iter()
+                .zip(&eq1)
+                .map(|(&k, eq1)| {
+                    let job = &jobs[k];
+                    let public = Public {
+                        params: &job.params,
+                        b: &job.b,
+                        a: &job.a,
+                        target: &job.target,
+                        c: &job.c,
+                        d_mat: mats[0],
+                        b_mat: mats[1],
+                        a_mat: mats[2],
+                        a_rand: &a_rand,
+                        v: &job.v,
+                        u: &job.u,
+                    };
+                    (public, eq1.as_slice(), job.alpha_pows.as_slice())
+                })
+                .collect();
+            mstar_many(ctx, &openings)
+        })();
+        match sums {
+            Err(e) => {
+                let e = VerifyError::from(e);
+                for &k in &group {
+                    verdicts[k] = Some(Err(e.clone()));
+                }
+            }
+            Ok(sums) => {
+                for (&k, (m, sum)) in group.iter().zip(sums) {
+                    let job = &jobs[k];
+                    let verdict = (|| {
+                        if job.first.is_some_and(|first| first != field.reduce(&sum)) {
+                            return Err(VerifyError::Check("linear sumcheck, round 1".into()));
+                        }
+                        if let Some((claim_alpha, y, point)) = &job.last {
+                            let split_l = job.params.table_vars - ctx.alpha();
+                            let g_at = field.mul(
+                                &mle_eval(field, &m, &point[..split_l]),
+                                &mle_eval(field, &job.alpha_pows[..d], &point[split_l..]),
+                            );
+                            if claim_alpha.unwrap_or(sum) != field.mul(y, &g_at) {
+                                return Err(VerifyError::Check(
+                                    "the linear sumcheck's final value".into(),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    })();
+                    verdicts[k] = Some(verdict);
+                }
+            }
+        }
     }
-    fs.exts(LABEL_FINAL, &[y]);
-    Ok((point, y))
+    verdicts
+        .into_iter()
+        .map(|v| v.expect("every job is in a group"))
+        .collect()
 }
 
 /// The verifier's reduction to the next claim (the mirror of [`reduce_prove`]): the weights at

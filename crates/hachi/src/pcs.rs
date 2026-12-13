@@ -148,8 +148,9 @@ use crate::commit::{Committed, Ctx, commit, commit_source, commit_source_parts, 
 use crate::error::VerifyError;
 use crate::fs::Fs;
 use crate::iteration::{
-    self, After, Claim, IterationProof, MessageView, OwnedParts, OwnedSource, Reduced, Witness,
-    check_exts, check_polys, commitment_randomness, evaluate_claim, table_eval,
+    self, After, Claim, IterationProof, MessageView, OwnedParts, OwnedSource, Reduced, SumcheckJob,
+    Witness, check_exts, check_jobs, check_polys, commitment_randomness, evaluate_claim,
+    table_eval,
 };
 use crate::params::{HachiChoices, Layout, Schedule, best_layout, max_digit};
 use crate::partials::{self, RoundValues};
@@ -2088,6 +2089,7 @@ impl<const K: usize> HachiPcs<K> {
     /// Runs the iterations' verifiers and the final step; `reduction` as for
     /// [`HachiPcs::prove_rest_with`]. With a tail in batched mode it returns the last claim for
     /// the caller (module documentation, "Tail"), and `None` otherwise.
+    #[allow(clippy::too_many_arguments)] // the opening's inputs and the jobs
     fn verify_rest(
         &self,
         layout: Layout,
@@ -2096,6 +2098,7 @@ impl<const K: usize> HachiPcs<K> {
         claim: Claim,
         proof: &Proof<K>,
         fs: &mut Fs,
+        mut jobs: Option<&mut Vec<SumcheckJob<K>>>,
     ) -> core::result::Result<Option<DeferredClaim<K>>, VerifyError> {
         let ctx = &self.ctx;
         let schedule = self.schedule(layout, reduction)?;
@@ -2119,8 +2122,10 @@ impl<const K: usize> HachiPcs<K> {
         {
             let tail_words = tail.map(|slot| slot.tail.commitment_words(params.table_vars));
             let last = index + 1 == count;
-            match iteration::verify_tail(ctx, index, params, &u, &claim, it, last, tail_words, fs)?
-            {
+            let jobs = jobs.as_deref_mut();
+            match iteration::verify_tail_with(
+                ctx, index, params, &u, &claim, it, last, tail_words, fs, jobs,
+            )? {
                 Reduced::Claim(next) => claim = next,
                 Reduced::Evaluation { point, value } => evaluation = Some((point, value)),
             }
@@ -2295,7 +2300,9 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<(), VerifyError> {
-        complete(self.verify_multilinear_with(commitment, vars, point, value, proof, context)?)
+        complete(
+            self.verify_multilinear_with(commitment, vars, point, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_multilinear`] in batched mode (module documentation, "Tail"): every
@@ -2312,10 +2319,13 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<DeferredClaim<K>, VerifyError> {
-        deferred(self.verify_multilinear_with(commitment, vars, point, value, proof, context)?)
+        deferred(
+            self.verify_multilinear_with(commitment, vars, point, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_multilinear`] up to the tail's claim, returned in batched mode.
+    #[allow(clippy::too_many_arguments)] // the opening's inputs and the jobs
     fn verify_multilinear_with(
         &self,
         commitment: &Commitment,
@@ -2324,6 +2334,7 @@ impl<const K: usize> HachiPcs<K> {
         value: &Ext<K>,
         proof: &Proof<K>,
         context: &[u8; 32],
+        jobs: Option<&mut Vec<SumcheckJob<K>>>,
     ) -> core::result::Result<Option<DeferredClaim<K>>, VerifyError> {
         let ctx = &self.ctx;
         self.check_commitment(commitment)?;
@@ -2407,6 +2418,7 @@ impl<const K: usize> HachiPcs<K> {
             claim,
             proof,
             &mut fs,
+            jobs,
         )
     }
 
@@ -2425,7 +2437,9 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<(), VerifyError> {
-        complete(self.verify_multilinear_ext_with(commitment, vars, point, value, proof, context)?)
+        complete(
+            self.verify_multilinear_ext_with(commitment, vars, point, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_multilinear_ext`] in batched mode (module documentation, "Tail"):
@@ -2443,10 +2457,13 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<DeferredClaim<K>, VerifyError> {
-        deferred(self.verify_multilinear_ext_with(commitment, vars, point, value, proof, context)?)
+        deferred(
+            self.verify_multilinear_ext_with(commitment, vars, point, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_multilinear_ext`] up to the tail's claim, returned in batched mode.
+    #[allow(clippy::too_many_arguments)] // the opening's inputs and the jobs
     fn verify_multilinear_ext_with(
         &self,
         commitment: &Commitment,
@@ -2455,6 +2472,7 @@ impl<const K: usize> HachiPcs<K> {
         value: &Ext<K>,
         proof: &Proof<K>,
         context: &[u8; 32],
+        jobs: Option<&mut Vec<SumcheckJob<K>>>,
     ) -> core::result::Result<Option<DeferredClaim<K>>, VerifyError> {
         let ctx = &self.ctx;
         self.check_commitment(commitment)?;
@@ -2515,6 +2533,7 @@ impl<const K: usize> HachiPcs<K> {
             claim,
             proof,
             &mut fs,
+            jobs,
         )
     }
 
@@ -2533,7 +2552,9 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<(), VerifyError> {
-        complete(self.verify_inner_product_with(commitment, len, weights, value, proof, context)?)
+        complete(
+            self.verify_inner_product_with(commitment, len, weights, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_inner_product`] in batched mode (module documentation, "Tail"): every
@@ -2551,10 +2572,13 @@ impl<const K: usize> HachiPcs<K> {
         proof: &Proof<K>,
         context: &[u8; 32],
     ) -> core::result::Result<DeferredClaim<K>, VerifyError> {
-        deferred(self.verify_inner_product_with(commitment, len, weights, value, proof, context)?)
+        deferred(
+            self.verify_inner_product_with(commitment, len, weights, value, proof, context, None)?,
+        )
     }
 
     /// [`HachiPcs::verify_inner_product`] up to the tail's claim, returned in batched mode.
+    #[allow(clippy::too_many_arguments)] // the opening's inputs and the jobs
     fn verify_inner_product_with(
         &self,
         commitment: &Commitment,
@@ -2563,6 +2587,7 @@ impl<const K: usize> HachiPcs<K> {
         value: &Ext<K>,
         proof: &Proof<K>,
         context: &[u8; 32],
+        jobs: Option<&mut Vec<SumcheckJob<K>>>,
     ) -> core::result::Result<Option<DeferredClaim<K>>, VerifyError> {
         let ctx = &self.ctx;
         self.check_commitment(commitment)?;
@@ -2616,6 +2641,7 @@ impl<const K: usize> HachiPcs<K> {
             claim,
             proof,
             &mut fs,
+            jobs,
         )
     }
 
@@ -3104,7 +3130,164 @@ impl<const K: usize> HachiPcs<K> {
             claim,
             proof,
             &mut fs,
+            None,
         )
+    }
+}
+
+/// One opening for [`HachiPcs::verify_batch`]: the inputs of the verify method of its kind.
+#[derive(Clone, Copy, Debug)]
+pub enum BatchOpening<'a, const K: usize> {
+    /// [`HachiPcs::verify_multilinear`]'s.
+    Multilinear {
+        /// The commitment.
+        commitment: &'a Commitment,
+        /// The point, one coordinate per variable.
+        point: &'a [Ext<K>],
+        /// The value.
+        value: &'a Ext<K>,
+        /// The proof.
+        proof: &'a Proof<K>,
+        /// The context.
+        context: &'a [u8; 32],
+    },
+    /// [`HachiPcs::verify_multilinear_ext`]'s.
+    MultilinearExt {
+        /// The commitment.
+        commitment: &'a Commitment,
+        /// The point, one coordinate per variable.
+        point: &'a [Ext<K>],
+        /// The value.
+        value: &'a Ext<K>,
+        /// The proof.
+        proof: &'a Proof<K>,
+        /// The context.
+        context: &'a [u8; 32],
+    },
+    /// [`HachiPcs::verify_inner_product`]'s.
+    InnerProduct {
+        /// The commitment.
+        commitment: &'a Commitment,
+        /// The weights, one per entry.
+        weights: &'a [Ext<K>],
+        /// The value.
+        value: &'a Ext<K>,
+        /// The proof.
+        proof: &'a Proof<K>,
+        /// The context.
+        context: &'a [u8; 32],
+    },
+}
+
+impl<const K: usize> HachiPcs<K> {
+    /// Verifies `openings` as the verify methods of their kinds verify each, with the checks that
+    /// read the public weights $m^\ast$ made together for the openings of one iteration and its
+    /// parameters, in one pass over that iteration's matrices (item 202; the $n$ openings of a
+    /// chain of Hachi-Co's base PCS share theirs). Each opening's other checks run first, each
+    /// iteration's two checks of $m^\ast$ recorded where they are made
+    /// ([`iteration::verify_tail`]), and the first failing check is the one its own verify method
+    /// fails at: so each result is the verify method's, `None` outside batched mode, the tail's
+    /// claim in it ([`HachiPcs::verify_multilinear`], [`HachiPcs::verify_multilinear_deferred`]).
+    /// Outside batched mode; [`HachiPcs::verify_batch_deferred`] in it.
+    pub fn verify_batch(
+        &self,
+        openings: &[BatchOpening<'_, K>],
+    ) -> Vec<core::result::Result<(), VerifyError>> {
+        self.verify_batch_with(openings)
+            .into_iter()
+            .map(|r| complete(r?))
+            .collect()
+    }
+
+    /// [`HachiPcs::verify_batch`] in batched mode: each opening's result is that of the deferred
+    /// verify method of its kind ([`HachiPcs::verify_multilinear_deferred`]).
+    pub fn verify_batch_deferred(
+        &self,
+        openings: &[BatchOpening<'_, K>],
+    ) -> Vec<core::result::Result<DeferredClaim<K>, VerifyError>> {
+        self.verify_batch_with(openings)
+            .into_iter()
+            .map(|r| deferred(r?))
+            .collect()
+    }
+
+    /// [`HachiPcs::verify_batch`] up to the tails' claims, returned in batched mode.
+    fn verify_batch_with(
+        &self,
+        openings: &[BatchOpening<'_, K>],
+    ) -> Vec<core::result::Result<Option<DeferredClaim<K>>, VerifyError>> {
+        let mut jobs: Vec<Vec<SumcheckJob<K>>> = openings.iter().map(|_| Vec::new()).collect();
+        let results: Vec<_> = openings
+            .iter()
+            .zip(jobs.iter_mut())
+            .map(|(opening, jobs)| match *opening {
+                BatchOpening::Multilinear {
+                    commitment,
+                    point,
+                    value,
+                    proof,
+                    context,
+                } => self.verify_multilinear_with(
+                    commitment,
+                    point.len(),
+                    point,
+                    value,
+                    proof,
+                    context,
+                    Some(jobs),
+                ),
+                BatchOpening::MultilinearExt {
+                    commitment,
+                    point,
+                    value,
+                    proof,
+                    context,
+                } => self.verify_multilinear_ext_with(
+                    commitment,
+                    point.len(),
+                    point,
+                    value,
+                    proof,
+                    context,
+                    Some(jobs),
+                ),
+                BatchOpening::InnerProduct {
+                    commitment,
+                    weights,
+                    value,
+                    proof,
+                    context,
+                } => self.verify_inner_product_with(
+                    commitment,
+                    weights.len(),
+                    weights,
+                    value,
+                    proof,
+                    context,
+                    Some(jobs),
+                ),
+            })
+            .collect();
+        let owners: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .flat_map(|(o, jobs)| core::iter::repeat_n(o, jobs.len()))
+            .collect();
+        let all: Vec<SumcheckJob<K>> = jobs.into_iter().flatten().collect();
+        let mut first: Vec<Option<VerifyError>> = openings.iter().map(|_| None).collect();
+        for (owner, verdict) in owners.into_iter().zip(check_jobs(&self.ctx, &all)) {
+            if let (None, Err(e)) = (&first[owner], verdict) {
+                first[owner] = Some(e);
+            }
+        }
+        results
+            .into_iter()
+            .zip(first)
+            .map(|(result, first)| match first {
+                Some(e) => Err(e),
+                None => result,
+            })
+            .collect()
     }
 }
 
@@ -3833,6 +4016,138 @@ mod tests {
 
     /// The verifier's message when the batching sumcheck ends on a false claim.
     const BATCH_CHECK: &str = "the batching sumcheck's final value";
+
+    /// Item 202: openings verified together (`HachiPcs::verify_batch`) have the verdicts that
+    /// their own verify methods give, for honest openings of one shape and for openings changed
+    /// where each check that reads M* is made (round 1 of an iteration's linear sumcheck, its
+    /// last round, v, which enters the claimed sum and the transcript), elsewhere (the final
+    /// value, the ring value), and twice, at plain multilinear openings with two iterations and at
+    /// hiding openings over F_{q^4} with a masked first iteration.
+    #[test]
+    fn openings_verified_together_have_the_verdicts_of_each() {
+        use super::BatchOpening;
+        for hiding in [false, true] {
+            let choices = HachiChoices {
+                fixed_iterations: Some(2),
+                ..if hiding {
+                    HachiChoices::toy_hiding(16)
+                } else {
+                    HachiChoices::toy(16)
+                }
+            };
+            let pcs = HachiPcs::<K>::new(Q, choices).unwrap();
+            let field = pcs.ctx().field();
+            let one = field.one();
+            let make = |seed: u64| {
+                let point: Vec<Ext<K>> = (0..VARS as u64)
+                    .map(|i| field.reduce(&Ext([7 * i + seed, 13 * i + 5, 17 + i * seed, 19])))
+                    .collect();
+                if hiding {
+                    let coeffs: Vec<Ext<K>> = (0..1u64 << VARS)
+                        .map(|i| field.reduce(&Ext([i * 7 + seed, i * 11 + 5, i + 3, i * seed])))
+                        .collect();
+                    let (com, state) = pcs.commit_multilinear_ext(&coeffs, &SEED).unwrap();
+                    let (value, proof) = pcs
+                        .prove_multilinear_ext(&state, &point, &CONTEXT, &SEED)
+                        .unwrap();
+                    (com, point, value, proof)
+                } else {
+                    let coeffs: Vec<u64> = (0..1u64 << VARS)
+                        .map(|i| (i.wrapping_mul(2_654_435_761) + 12_345 * seed) % Q)
+                        .collect();
+                    let (com, state) = pcs.commit_multilinear(&coeffs, &SEED).unwrap();
+                    let (value, proof) = pcs
+                        .prove_multilinear(&state, &point, &CONTEXT, &SEED)
+                        .unwrap();
+                    (com, point, value, proof)
+                }
+            };
+            let honest: Vec<_> = (1..=3).map(make).collect();
+            let mut cases = honest.clone();
+            let changed = |k: usize, change: &dyn Fn(&mut Proof<K>)| {
+                let mut case = honest[k % honest.len()].clone();
+                change(&mut case.3);
+                case
+            };
+            let bump = |x: &mut Ext<K>| *x = field.add(x, &one);
+            cases.push(changed(0, &|p| {
+                bump(&mut p.iterations[0].rounds[0].h_alpha[0])
+            }));
+            cases.push(changed(1, &|p| {
+                bump(&mut p.iterations[1].rounds[0].h_alpha[1])
+            }));
+            cases.push(changed(2, &|p| {
+                let last = p.iterations[0].rounds.len() - 1;
+                bump(&mut p.iterations[0].rounds[last].h_alpha[2]);
+            }));
+            cases.push(changed(0, &|p| {
+                let v = &mut p.iterations[1].v[0].0[0];
+                *v = (*v + 1) % Q;
+            }));
+            cases.push(changed(1, &|p| bump(&mut p.iterations[1].final_eval)));
+            cases.push(changed(2, &|p| {
+                let c = &mut p.ring_value.0[0];
+                *c = (*c + 1) % Q;
+            }));
+            cases.push(changed(0, &|p| {
+                bump(&mut p.iterations[0].rounds[0].h_alpha[0]);
+                bump(&mut p.iterations[1].rounds[0].h0[0]);
+            }));
+            let each: Vec<Result<(), VerifyError>> = cases
+                .iter()
+                .map(|(com, point, value, proof)| {
+                    if hiding {
+                        pcs.verify_multilinear_ext(com, VARS, point, value, proof, &CONTEXT)
+                    } else {
+                        pcs.verify_multilinear(com, VARS, point, value, proof, &CONTEXT)
+                    }
+                })
+                .collect();
+            let batch: Vec<BatchOpening<'_, K>> = cases
+                .iter()
+                .map(|(commitment, point, value, proof)| {
+                    if hiding {
+                        BatchOpening::MultilinearExt {
+                            commitment,
+                            point,
+                            value,
+                            proof,
+                            context: &CONTEXT,
+                        }
+                    } else {
+                        BatchOpening::Multilinear {
+                            commitment,
+                            point,
+                            value,
+                            proof,
+                            context: &CONTEXT,
+                        }
+                    }
+                })
+                .collect();
+            assert_eq!(pcs.verify_batch(&batch), each, "hiding {hiding}");
+            // The honest ones are accepted, and the changes reach the checks of M*.
+            assert!(
+                each[..3].iter().all(Result::is_ok),
+                "hiding {hiding}: {each:?}"
+            );
+            rejected_by(
+                &each[3],
+                "linear sumcheck, round 1",
+                "round 1 of iteration 0",
+            );
+            rejected_by(
+                &each[4],
+                "linear sumcheck, round 1",
+                "round 1 of iteration 1",
+            );
+            rejected_by(&each[9], "linear sumcheck, round 1", "two changes");
+            assert!(
+                each[3..].iter().all(Result::is_err),
+                "hiding {hiding}: {each:?}"
+            );
+        }
+    }
 
     #[test]
     fn packing_by_batches_from_the_end_is_the_packing_in_order() {

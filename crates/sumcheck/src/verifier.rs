@@ -753,64 +753,76 @@ pub fn verify_checks<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
     // The openings of the base PCS.
     let weights0 = blinder_weights(f, &point, l.d0);
     let weights1 = blinder_weights(f, &point, l.d1);
+    // The contexts of every party's openings, in the order the loop over the parties drew them.
+    let contexts: Vec<[[u8; 32]; 3]> = (0..l.n)
+        .map(|p0| ClaimedPoly::ORDER.map(|poly| ch.context(&opening_label(p0 + 1, poly))))
+        .collect();
+    let context_of = |p0: usize, poly: ClaimedPoly| {
+        let i = ClaimedPoly::ORDER
+            .iter()
+            .position(|p| *p == poly)
+            .unwrap_or(0);
+        &contexts[p0][i]
+    };
+    let item = |p0: usize, poly: ClaimedPoly| {
+        (
+            transcript.commitments.of(poly)[p0].as_slice(),
+            transcript.openings.of(poly)[p0].as_slice(),
+        )
+    };
+    // The verdicts of each party in the order w, g0, g1 (`slot`): of the one merged opening for
+    // all three, or of the party-level checks of the three openings
+    // (`BasePcs::verify_all_openings`, which may check the parties' openings together).
+    let verdicts: Vec<[Option<String>; 3]> = if pcs.merges() {
+        pcs.begin_openings();
+        let verdicts = (0..l.n)
+            .map(|p0| {
+                let values = [finals.w[p0], finals.g0[p0], finals.g1[p0]];
+                let error = check_merged(
+                    pcs,
+                    [
+                        item(p0, ClaimedPoly::W),
+                        item(p0, ClaimedPoly::G0),
+                        item(p0, ClaimedPoly::G1),
+                    ],
+                    &point,
+                    [&weights0, &weights1],
+                    &values,
+                    context_of(p0, ClaimedPoly::W),
+                )
+                .err();
+                [error.clone(), error.clone(), error]
+            })
+            .collect();
+        pcs.end_openings();
+        verdicts
+    } else {
+        let opening = |p0: usize, poly: ClaimedPoly| {
+            let (commitment, proof) = item(p0, poly);
+            OpeningWords {
+                commitment,
+                proof,
+                kind: opening_kind(l.pad_rule, poly, &point, [&weights0, &weights1]),
+                value: &finals.of(poly)[p0],
+                context: context_of(p0, poly),
+            }
+        };
+        let parties = (0..l.n)
+            .map(|p0| {
+                [ClaimedPoly::W, ClaimedPoly::G0, ClaimedPoly::G1].map(|poly| opening(p0, poly))
+            })
+            .collect();
+        pcs.verify_all_openings(parties)
+            .into_iter()
+            .map(|verdicts| verdicts.map(core::result::Result::err))
+            .collect()
+    };
     let mut openings = Vec::with_capacity(3 * l.n);
-    pcs.begin_openings();
-    for p0 in 0..l.n {
-        let party = p0 + 1;
-        let contexts = ClaimedPoly::ORDER.map(|poly| ch.context(&opening_label(party, poly)));
-        let context_of = |poly: ClaimedPoly| {
-            let i = ClaimedPoly::ORDER
-                .iter()
-                .position(|p| *p == poly)
-                .unwrap_or(0);
-            &contexts[i]
-        };
-        let item = |poly: ClaimedPoly| {
-            (
-                transcript.commitments.of(poly)[p0].as_slice(),
-                transcript.openings.of(poly)[p0].as_slice(),
-            )
-        };
-        // The verdicts in the order w, g0, g1 (`slot`): of the one merged opening for all three,
-        // or of the party-level check of the three openings (`BasePcs::verify_openings`).
-        let verdicts: [Option<String>; 3] = if pcs.merges() {
-            let values = [finals.w[p0], finals.g0[p0], finals.g1[p0]];
-            let error = check_merged(
-                pcs,
-                [
-                    item(ClaimedPoly::W),
-                    item(ClaimedPoly::G0),
-                    item(ClaimedPoly::G1),
-                ],
-                &point,
-                [&weights0, &weights1],
-                &values,
-                context_of(ClaimedPoly::W),
-            )
-            .err();
-            [error.clone(), error.clone(), error]
-        } else {
-            let opening = |poly: ClaimedPoly| {
-                let (commitment, proof) = item(poly);
-                OpeningWords {
-                    commitment,
-                    proof,
-                    kind: opening_kind(l.pad_rule, poly, &point, [&weights0, &weights1]),
-                    value: &finals.of(poly)[p0],
-                    context: context_of(poly),
-                }
-            };
-            pcs.verify_openings([
-                opening(ClaimedPoly::W),
-                opening(ClaimedPoly::G0),
-                opening(ClaimedPoly::G1),
-            ])
-            .map(core::result::Result::err)
-        };
+    for (p0, verdicts) in verdicts.iter().enumerate() {
         for poly in ClaimedPoly::ORDER {
             openings.push(OpeningCheck {
                 claim: Claim {
-                    party,
+                    party: p0 + 1,
                     poly,
                     value: finals.of(poly)[p0],
                 },
@@ -818,7 +830,6 @@ pub fn verify_checks<const K: usize, P: BasePcs<K>, H: Challenger<K>>(
             });
         }
     }
-    pcs.end_openings();
     // V's own F_{0,p}(a) and F_{1,p}(a).
     let eq_u = eq_table(f, &point[..l.ell_u])?;
     let range_sum = |rows: &Range<usize>| sum(f, &eq_u[rows.clone()]);

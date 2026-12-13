@@ -469,6 +469,25 @@ pub trait BasePcs<const K: usize>: Send + Sync {
         openings.map(|opening| check_opening_words(self, &opening))
     }
 
+    /// The party-level checks of every prover's three openings, one entry per prover in order,
+    /// each as [`BasePcs::verify_openings`] gives it. By default [`BasePcs::begin_openings`],
+    /// [`BasePcs::verify_openings`] for each prover in turn and [`BasePcs::end_openings`]. A scheme
+    /// may check openings of several provers together (Hachi reads the public matrices once for
+    /// the $n$ openings of each chain); it must give each the verdict that
+    /// [`BasePcs::verify_openings`] gives it.
+    fn verify_all_openings(
+        &self,
+        parties: Vec<[OpeningWords<'_, K>; 3]>,
+    ) -> Vec<[core::result::Result<(), String>; 3]> {
+        self.begin_openings();
+        let verdicts = parties
+            .into_iter()
+            .map(|openings| self.verify_openings(openings))
+            .collect();
+        self.end_openings();
+        verdicts
+    }
+
     /// Called by Hachi-Co's verifier before it checks the $3n$ openings of a proof, with
     /// [`BasePcs::end_openings`] after them, so that a scheme may share work among the openings
     /// and free it afterwards (Hachi keeps the public matrices that the $n$ openings of each

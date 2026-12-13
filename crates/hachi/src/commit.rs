@@ -105,6 +105,15 @@ impl<const K: usize> Ctx<K> {
         }
     }
 
+    /// Whether [`Ctx::cache_matrices`] is on.
+    pub(crate) fn caching_matrices(&self) -> bool {
+        self.cache
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// [`Ctx::matrix`], expanded once while [`Ctx::cache_matrices`] is on and then read from the
     /// cache: the same entries, since a matrix is a function of its kind, iteration and shape.
     ///
