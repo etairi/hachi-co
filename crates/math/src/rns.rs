@@ -100,32 +100,26 @@ fn to_lanes<'a, T: Copy + 'a, U: Copy>(
     }
 }
 
-/// Reads lane $l$ of `buffer` (the layout of [`to_lanes`], $n$ values per lane) into
-/// `out[first + l stride..][..n]`, by blocks as [`to_lanes`] writes them (item 209).
+/// Reads lane $l$ of `buffer` (the layout of [`to_lanes`], $n$ values per lane, one lane per
+/// output) into the first $n$ values of `outs[l]`, by blocks as [`to_lanes`] writes them (item
+/// 209), straight into each lane's place (item 217).
 #[inline(always)]
-fn from_lanes(
-    buffer: &[f64],
-    n: usize,
-    lanes: usize,
-    out: &mut [f64],
-    first: usize,
-    stride: usize,
-) {
+fn from_lanes<O: AsMut<[f64]>>(buffer: &[f64], n: usize, outs: &mut [O]) {
+    let lanes = outs.len();
     debug_assert_eq!(buffer.len(), n * lanes);
     if lanes == LANES && n.is_multiple_of(LANES) {
         let (rows, _) = buffer.as_chunks::<LANES>();
         for (b, block) in rows.as_chunks::<LANES>().0.iter().enumerate() {
-            for l in 0..LANES {
-                let run = &mut out[first + l * stride + b * LANES..][..LANES];
+            for (l, out) in outs.iter_mut().enumerate() {
+                let run = &mut out.as_mut()[b * LANES..][..LANES];
                 for (slot, row) in run.iter_mut().zip(block) {
                     *slot = row[l];
                 }
             }
         }
     } else {
-        for l in 0..lanes {
-            let run = &mut out[first + l * stride..][..n];
-            for (j, slot) in run.iter_mut().enumerate() {
+        for (l, out) in outs.iter_mut().enumerate() {
+            for (j, slot) in out.as_mut()[..n].iter_mut().enumerate() {
                 *slot = buffer[j * lanes + l];
             }
         }
@@ -281,7 +275,6 @@ impl Plan {
         // A centered value below a prime is its own residue, so one pass serves those primes.
         let doubles: Vec<f64> = centered.iter().map(|c| *c as f64).collect();
         let mut buffer = vec![0f64; n * lanes];
-        let mut lane_values = vec![0f64; n * lanes];
         for plan in &self.plans[..primes] {
             if self.half_q < plan.modulus() {
                 buffer.copy_from_slice(&doubles);
@@ -291,9 +284,10 @@ impl Plan {
                 }
             }
             plan.forward(&mut buffer, lanes);
-            from_lanes(&buffer, n, lanes, &mut lane_values, 0, n);
-            for (residues, values) in out.iter_mut().zip(lane_values.chunks_exact(n)) {
-                residues.push(values.to_vec());
+            let mut lane_values: Vec<Vec<f64>> = (0..lanes).map(|_| vec![0f64; n]).collect();
+            from_lanes(&buffer, n, &mut lane_values);
+            for (residues, values) in out.iter_mut().zip(lane_values) {
+                residues.push(values);
             }
         }
         out
@@ -717,14 +711,12 @@ impl Plan {
                 to_lanes(buffer, n, lanes, entry, 0.0, |c| plan.lift(c));
             }
             plan.forward(buffer, lanes);
-            from_lanes(
-                buffer,
-                n,
-                lanes,
-                transformed,
-                (k * primes + p) * n,
-                primes * n,
-            );
+            let first = (k * primes + p) * n;
+            let mut outs: Vec<&mut [f64]> = transformed[first..]
+                .chunks_mut(primes * n)
+                .take(lanes)
+                .collect();
+            from_lanes(buffer, n, &mut outs);
         }
     }
 
@@ -860,7 +852,9 @@ mod tests {
                     // Back to the lanes, apart by a stride, from an offset.
                     let (first, stride) = (3, n + 5);
                     let mut back = vec![-2.0f64; first + lanes * stride];
-                    from_lanes(&out, n, lanes, &mut back, first, stride);
+                    let mut outs: Vec<&mut [f64]> =
+                        back[first..].chunks_mut(stride).take(lanes).collect();
+                    from_lanes(&out, n, &mut outs);
                     for (i, x) in back.iter().enumerate() {
                         let lane = i.checked_sub(first).map(|k| (k / stride, k % stride));
                         let expected = match lane {
