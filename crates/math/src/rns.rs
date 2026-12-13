@@ -63,6 +63,75 @@ type Residues = Vec<Vec<f64>>;
 /// products of at most $0.61 p$ stay below $8p$ ([`crate::fma`]).
 const LAZY_SUMS: usize = 8;
 
+/// Writes the `lanes` entries `entry(l)`, at most $n$ values each (the others zero), into `out`
+/// side by side, mapped by `f`: value $j$ of entry $l$ at $j \cdot \mathrm{lanes} + l$, the
+/// layout of the forward transforms ([`FmaPlan::forward`]). With [`LANES`] full entries and $n$ a
+/// multiple of it, by blocks of [`LANES`] values of every entry, each read as one run and written
+/// into [`LANES`] consecutive positions of each of [`LANES`] consecutive rows, in place of a pass
+/// over `out` per entry with a stride (item 209): the same values in the same places.
+#[inline(always)]
+fn to_lanes<'a, T: Copy + 'a, U: Copy>(
+    out: &mut [U],
+    n: usize,
+    lanes: usize,
+    entry: impl Fn(usize) -> &'a [T],
+    zero: U,
+    f: impl Fn(T) -> U,
+) {
+    debug_assert_eq!(out.len(), n * lanes);
+    let full = (0..lanes).all(|l| entry(l).len() == n);
+    if lanes == LANES && n.is_multiple_of(LANES) && full {
+        let (rows, _) = out.as_chunks_mut::<LANES>();
+        for (b, block) in rows.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+            for l in 0..LANES {
+                let run = &entry(l)[b * LANES..][..LANES];
+                for (row, x) in block.iter_mut().zip(run) {
+                    row[l] = f(*x);
+                }
+            }
+        }
+    } else {
+        out.fill(zero);
+        for l in 0..lanes {
+            for (j, x) in entry(l).iter().take(n).enumerate() {
+                out[j * lanes + l] = f(*x);
+            }
+        }
+    }
+}
+
+/// Reads lane $l$ of `buffer` (the layout of [`to_lanes`], $n$ values per lane) into
+/// `out[first + l stride..][..n]`, by blocks as [`to_lanes`] writes them (item 209).
+#[inline(always)]
+fn from_lanes(
+    buffer: &[f64],
+    n: usize,
+    lanes: usize,
+    out: &mut [f64],
+    first: usize,
+    stride: usize,
+) {
+    debug_assert_eq!(buffer.len(), n * lanes);
+    if lanes == LANES && n.is_multiple_of(LANES) {
+        let (rows, _) = buffer.as_chunks::<LANES>();
+        for (b, block) in rows.as_chunks::<LANES>().0.iter().enumerate() {
+            for l in 0..LANES {
+                let run = &mut out[first + l * stride + b * LANES..][..LANES];
+                for (slot, row) in run.iter_mut().zip(block) {
+                    *slot = row[l];
+                }
+            }
+        }
+    } else {
+        for l in 0..lanes {
+            let run = &mut out[first + l * stride..][..n];
+            for (j, slot) in run.iter_mut().enumerate() {
+                *slot = buffer[j * lanes + l];
+            }
+        }
+    }
+}
+
 /// A sum of products in the NTT form.
 struct Accumulator {
     values: Residues,
@@ -193,19 +262,26 @@ impl Plan {
     fn forward_batch<A: AsRef<[u64]>>(&self, batch: &[A], primes: usize) -> Vec<Residues> {
         let lanes = batch.len();
         debug_assert!((1..=LANES).contains(&lanes));
+        let n = self.n;
         let mut out = vec![Vec::with_capacity(primes); lanes];
-        let mut centered = vec![0i64; self.n * lanes];
-        for (lane, a) in batch.iter().enumerate() {
-            for (slot, x) in centered[lane..].iter_mut().step_by(lanes).zip(a.as_ref()) {
-                let v = reduce(*x, self.q);
+        let mut centered = vec![0i64; n * lanes];
+        to_lanes(
+            &mut centered,
+            n,
+            lanes,
+            |l| batch[l].as_ref(),
+            0,
+            |x| {
+                let v = reduce(x, self.q);
                 // The coefficients are random, so the selection stays free of branches.
                 let negative = v as i64 - self.q as i64;
-                *slot = select_unpredictable(v > self.half_q, negative, v as i64);
-            }
-        }
+                select_unpredictable(v > self.half_q, negative, v as i64)
+            },
+        );
         // A centered value below a prime is its own residue, so one pass serves those primes.
         let doubles: Vec<f64> = centered.iter().map(|c| *c as f64).collect();
-        let mut buffer = vec![0f64; self.n * lanes];
+        let mut buffer = vec![0f64; n * lanes];
+        let mut lane_values = vec![0f64; n * lanes];
         for plan in &self.plans[..primes] {
             if self.half_q < plan.modulus() {
                 buffer.copy_from_slice(&doubles);
@@ -215,8 +291,9 @@ impl Plan {
                 }
             }
             plan.forward(&mut buffer, lanes);
-            for (lane, residues) in out.iter_mut().enumerate() {
-                residues.push(buffer[lane..].iter().step_by(lanes).copied().collect());
+            from_lanes(&buffer, n, lanes, &mut lane_values, 0, n);
+            for (residues, values) in out.iter_mut().zip(lane_values.chunks_exact(n)) {
+                residues.push(values.to_vec());
             }
         }
         out
@@ -479,6 +556,7 @@ impl Plan {
         // Entry k of a piece, prime p, at (k primes + p) n.
         let mut transformed = vec![0f64; NADDS * primes * n];
         let mut lanes_buffer = vec![0f64; LANES * n];
+        let mut doubles_buffer = vec![0f64; LANES * n];
         let mut acc = self.zero_accumulator(primes);
         let mut next = 0;
         for piece in pieces {
@@ -495,26 +573,15 @@ impl Plan {
                 return Err(Error::Overflow);
             }
             for (batch_index, batch) in values.chunks(LANES * n).enumerate() {
-                let lanes = batch.len() / n;
-                let buffer = &mut lanes_buffer[..lanes * n];
-                for (p, plan) in self.plans[..primes].iter().enumerate() {
-                    // The values are at most `bound` in absolute value: below the prime, each is its
-                    // own residue.
-                    let direct = bound < plan.modulus();
-                    for (lane, entry) in batch.chunks_exact(n).enumerate() {
-                        for (slot, c) in buffer[lane..].iter_mut().step_by(lanes).zip(entry) {
-                            *slot = if direct { *c as f64 } else { plan.lift(*c) };
-                        }
-                    }
-                    plan.forward(buffer, lanes);
-                    for lane in 0..lanes {
-                        let k = batch_index * LANES + lane;
-                        let to = &mut transformed[(k * primes + p) * n..][..n];
-                        for (slot, x) in to.iter_mut().zip(buffer[lane..].iter().step_by(lanes)) {
-                            *slot = *x;
-                        }
-                    }
-                }
+                self.transform_lanes(
+                    batch,
+                    bound,
+                    primes,
+                    &mut lanes_buffer,
+                    &mut doubles_buffer,
+                    &mut transformed,
+                    batch_index * LANES,
+                );
             }
             for (row, sum) in m.rows.iter().zip(out.iter_mut()) {
                 for (k, x) in row[piece.clone()].iter().enumerate() {
@@ -565,6 +632,7 @@ impl Plan {
         // Vector v, entry k of a piece, prime p, at ((v NADDS + k) primes + p) n.
         let mut transformed = vec![0f64; vectors * NADDS * primes * n];
         let mut lanes_buffer = vec![0f64; LANES * n];
+        let mut doubles_buffer = vec![0f64; LANES * n];
         let mut accs: Vec<Accumulator> = (0..vectors)
             .map(|_| self.zero_accumulator(primes))
             .collect();
@@ -584,26 +652,15 @@ impl Plan {
                     return Err(Error::Overflow);
                 }
                 for (batch_index, batch) in values.chunks(LANES * n).enumerate() {
-                    let lanes = batch.len() / n;
-                    let buffer = &mut lanes_buffer[..lanes * n];
-                    for (p, plan) in self.plans[..primes].iter().enumerate() {
-                        // As in `mat_vec_prepared_pieces`: the values are at most `bound`.
-                        let direct = bound < plan.modulus();
-                        for (lane, entry) in batch.chunks_exact(n).enumerate() {
-                            for (slot, c) in buffer[lane..].iter_mut().step_by(lanes).zip(entry) {
-                                *slot = if direct { *c as f64 } else { plan.lift(*c) };
-                            }
-                        }
-                        plan.forward(buffer, lanes);
-                        for lane in 0..lanes {
-                            let k = v * NADDS + batch_index * LANES + lane;
-                            let to = &mut transformed[(k * primes + p) * n..][..n];
-                            for (slot, x) in to.iter_mut().zip(buffer[lane..].iter().step_by(lanes))
-                            {
-                                *slot = *x;
-                            }
-                        }
-                    }
+                    self.transform_lanes(
+                        batch,
+                        bound,
+                        primes,
+                        &mut lanes_buffer,
+                        &mut doubles_buffer,
+                        &mut transformed,
+                        v * NADDS + batch_index * LANES,
+                    );
                 }
             }
             for (r, row) in m.rows.iter().enumerate() {
@@ -626,6 +683,49 @@ impl Plan {
             });
         }
         Ok(out)
+    }
+
+    /// The forward transforms of the entries of `batch` (at most [`LANES`] of $n$ centered values
+    /// each, of absolute value at most `bound`) for the first `primes` primes, [`LANES`] at a
+    /// time, into `transformed`: entry $l$, prime $p$ at $((k + l) \cdot \mathrm{primes} + p) n$.
+    /// Below a prime a value is its own residue, so the doubles of the values are laid out once
+    /// for every such prime (`doubles`, as `buffer` [`LANES`] $n$ long).
+    #[allow(clippy::too_many_arguments)] // the batch, its bound, the primes, two buffers, the output
+    fn transform_lanes(
+        &self,
+        batch: &[i64],
+        bound: u64,
+        primes: usize,
+        buffer: &mut [f64],
+        doubles: &mut [f64],
+        transformed: &mut [f64],
+        k: usize,
+    ) {
+        let n = self.n;
+        let lanes = batch.len() / n;
+        let entry = |l: usize| &batch[l * n..][..n];
+        let buffer = &mut buffer[..lanes * n];
+        let doubles = &mut doubles[..lanes * n];
+        let plans = &self.plans[..primes];
+        if plans.iter().any(|plan| bound < plan.modulus()) {
+            to_lanes(doubles, n, lanes, entry, 0.0, |c| c as f64);
+        }
+        for (p, plan) in plans.iter().enumerate() {
+            if bound < plan.modulus() {
+                buffer.copy_from_slice(doubles);
+            } else {
+                to_lanes(buffer, n, lanes, entry, 0.0, |c| plan.lift(c));
+            }
+            plan.forward(buffer, lanes);
+            from_lanes(
+                buffer,
+                n,
+                lanes,
+                transformed,
+                (k * primes + p) * n,
+                primes * n,
+            );
+        }
     }
 
     /// [`Plan::mac`] with `y` given as the residues of its primes side by side, $n$ each.
@@ -733,6 +833,46 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::arith::tests::SplitMix;
+
+    /// `to_lanes` and `from_lanes`, by blocks or not, against the layout of the transforms written
+    /// value by value (value $j$ of entry $l$ at $j \cdot \mathrm{lanes} + l$), for every number of
+    /// lanes, degrees with and without whole blocks, and entries shorter than $n$.
+    #[test]
+    fn the_lanes_are_laid_out_side_by_side() {
+        let mut rng = SplitMix(209);
+        for n in [1usize, 4, 8, 16, 24, 64] {
+            for lanes in 1..=LANES {
+                for short in [false, true] {
+                    let entries: Vec<Vec<i64>> = (0..lanes)
+                        .map(|l| {
+                            let len = if short && l % 3 == 1 { n / 2 } else { n };
+                            (0..len).map(|_| rng.next() as i64 >> 11).collect()
+                        })
+                        .collect();
+                    let mut want = vec![-1.0f64; n * lanes];
+                    for (j, slot) in want.iter_mut().enumerate() {
+                        let x = entries[j % lanes].get(j / lanes).copied().unwrap_or(0);
+                        *slot = x as f64 * 0.5;
+                    }
+                    let mut out = vec![7.0f64; n * lanes];
+                    to_lanes(&mut out, n, lanes, |l| &entries[l], 0.0, |x| x as f64 * 0.5);
+                    assert_eq!(out, want, "to_lanes, n {n}, {lanes} lanes, short {short}");
+                    // Back to the lanes, apart by a stride, from an offset.
+                    let (first, stride) = (3, n + 5);
+                    let mut back = vec![-2.0f64; first + lanes * stride];
+                    from_lanes(&out, n, lanes, &mut back, first, stride);
+                    for (i, x) in back.iter().enumerate() {
+                        let lane = i.checked_sub(first).map(|k| (k / stride, k % stride));
+                        let expected = match lane {
+                            Some((l, j)) if j < n => want[j * lanes + l],
+                            _ => -2.0,
+                        };
+                        assert_eq!(*x, expected, "from_lanes, n {n}, {lanes} lanes, at {i}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The number of primes is the least one that satisfies the bound, checked against the bound
     /// recomputed with num-bigint, for moduli and degrees at both ends of the range.
