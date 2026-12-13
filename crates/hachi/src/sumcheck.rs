@@ -51,6 +51,7 @@ use crate::mle::{fold_top, interpolate};
 use crate::table::ResidueTable;
 use crate::{Error, Result};
 use hachi_co_math::montgomery::{Arith, Montgomery};
+use hachi_co_math::nodes::{NodeScratch, RangeNodes};
 use hachi_co_math::{Ext, Fqk};
 use rayon::prelude::*;
 
@@ -183,6 +184,17 @@ impl RangeFactors {
         }
     }
 
+    /// $P$ at `count` nodes of a pair ([`RangeNodes`], items 208 and 215), in the representation
+    /// of `arith`.
+    fn nodes<const K: usize, A: Arith<K>>(
+        &self,
+        arith: &A,
+        field: &Fqk<K>,
+        count: usize,
+    ) -> RangeNodes<K> {
+        RangeNodes::new(arith, field, self.center, &self.pairs, &self.single, count)
+    }
+
     /// The same factors for the canonical products only (for the tests of both paths).
     #[cfg(test)]
     fn canonical(mut self) -> Self {
@@ -246,301 +258,6 @@ macro_rules! with_node_arith {
     };
 }
 
-/// The products of a factor's value at a node in units of an addition of $\mathbb F_{q^K}$, for
-/// [`RangeNodes::cost`]: a product is about 18 multiplications of words and their additions, an
-/// addition four additions of words and their comparisons.
-const PRODUCT_COST: usize = 4;
-
-/// A block of [`RangeNodes`]: factors $v - a$ (`pairs`, $\phi(a)$) and $w - e$ (`single`,
-/// $\phi(e)$), of `degree` in $t$, formed by products at the first `direct` nodes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Block {
-    pairs: Vec<u64>,
-    single: Vec<u64>,
-    degree: usize,
-    direct: usize,
-}
-
-/// $P$ at the nodes $w_t = w + t\,dw$, $t \lt$ `nodes`, of a pair, in the working representation
-/// of an [`Arith`] (item 208). In $t$ the factors of [`RangeFactors`] are polynomials, $v_t - a$
-/// of degree 2 and $w_t - e$ of degree 1, and they are multiplied in blocks: a block of degree
-/// $d$ is formed by products at the nodes $t \le d$ only and extended to the others by its
-/// differences (its $(d + 1)$-th difference vanishes), $d$ additions per node, and $P$ is the
-/// product of the blocks. $v_t$ is formed at $t \le 2$ and extended likewise. The blocks are
-/// chosen by a count of products and additions ([`RangeNodes::cost`]). Every step is an identity
-/// of the field, so the values are those of the products node by node.
-#[derive(Clone, Debug)]
-struct RangeNodes<const K: usize> {
-    /// $\phi(s)$, for $v = w (w - s)$.
-    center: u64,
-    blocks: Vec<Block>,
-    nodes: usize,
-    /// The nodes at which $v$ is needed.
-    v_nodes: usize,
-    /// $\phi(1)$, the product of no factors.
-    one: Ext<K>,
-    /// The modulus, for the additions of the nodes and the differences ([`add_mod`]).
-    q: u64,
-}
-
-/// The working space of [`RangeNodes::values`]: $w_t$, $v_t$, a block's values, its differences,
-/// and the values of $P$.
-struct NodeScratch<const K: usize> {
-    w: Vec<Ext<K>>,
-    v: Vec<Ext<K>>,
-    block: Vec<Ext<K>>,
-    diff: Vec<Ext<K>>,
-    values: Vec<Ext<K>>,
-}
-
-impl<const K: usize> RangeNodes<K> {
-    /// The blocks of least [`RangeNodes::cost`] for `nodes` nodes.
-    fn new<A: Arith<K>>(arith: &A, field: &Fqk<K>, range: &RangeFactors, nodes: usize) -> Self {
-        let factors = range.pairs.len() + range.single.len();
-        let count = (1..=factors.max(1))
-            .min_by_key(|count| Self::cost(&Self::partition(range, nodes, *count), nodes))
-            .unwrap_or(1);
-        Self::with_blocks(arith, field, range, nodes, count)
-    }
-
-    /// The factors of `range` in `count` blocks (fewer if there are fewer factors), with their
-    /// constants in the representation of `arith`.
-    fn with_blocks<A: Arith<K>>(
-        arith: &A,
-        field: &Fqk<K>,
-        range: &RangeFactors,
-        nodes: usize,
-        count: usize,
-    ) -> Self {
-        let mut blocks = Self::partition(range, nodes, count);
-        for block in &mut blocks {
-            for c in block.pairs.iter_mut().chain(&mut block.single) {
-                *c = arith.enter_base(*c);
-            }
-        }
-        Self {
-            center: arith.enter_base(range.center),
-            v_nodes: Self::v_nodes(&blocks),
-            blocks,
-            nodes,
-            one: arith.enter(&field.one()),
-            q: field.modulus(),
-        }
-    }
-
-    /// The factors in `count` blocks of about equal degrees, in order (the pairs, of degree 2,
-    /// then the single digits, of degree 1), with their residues; no empty block.
-    fn partition(range: &RangeFactors, nodes: usize, count: usize) -> Vec<Block> {
-        let factors = range.pairs.iter().map(|a| (*a, 2));
-        let factors: Vec<(u64, usize)> = factors
-            .chain(range.single.iter().map(|e| (*e, 1)))
-            .collect();
-        let total: usize = factors.iter().map(|(_, degree)| degree).sum();
-        let mut blocks = vec![Block::default(); count.max(1)];
-        let mut start = 0;
-        for (c, degree) in factors {
-            let block = &mut blocks[start * count.max(1) / total];
-            if degree == 2 {
-                block.pairs.push(c);
-            } else {
-                block.single.push(c);
-            }
-            block.degree += degree;
-            start += degree;
-        }
-        blocks.retain(|block| block.degree > 0);
-        for block in &mut blocks {
-            block.direct = nodes.min(block.degree + 1);
-        }
-        blocks
-    }
-
-    /// The nodes at which $v_t$ is needed: the direct nodes of the blocks with pairs.
-    fn v_nodes(blocks: &[Block]) -> usize {
-        blocks
-            .iter()
-            .filter(|block| !block.pairs.is_empty())
-            .map(|block| block.direct)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// The cost of `blocks` at `nodes` nodes, in additions, a product taken as [`PRODUCT_COST`]
-    /// of them: the products of $v_t$, of the blocks at their direct nodes and of the blocks
-    /// together at every node, and the additions of the differences.
-    fn cost(blocks: &[Block], nodes: usize) -> usize {
-        let v_nodes = Self::v_nodes(blocks);
-        let mut products = v_nodes.min(3) + nodes * blocks.len().saturating_sub(1);
-        let mut additions = 2 * v_nodes.saturating_sub(3);
-        for block in blocks {
-            products += block.direct * (block.pairs.len() + block.single.len() - 1);
-            if block.direct < nodes {
-                additions += block.degree * (block.degree + 1) / 2;
-                additions += (nodes - block.direct) * block.degree;
-            }
-        }
-        PRODUCT_COST * products + additions
-    }
-
-    /// The working space of [`RangeNodes::values`].
-    fn scratch(&self) -> NodeScratch<K> {
-        let degree = self.blocks.iter().map(|b| b.degree).max().unwrap_or(0);
-        let zero = Ext([0; K]);
-        NodeScratch {
-            w: vec![zero; self.nodes],
-            v: vec![zero; self.v_nodes],
-            block: vec![zero; self.nodes],
-            diff: vec![zero; degree + 1],
-            values: vec![zero; self.nodes],
-        }
-    }
-
-    /// $\phi(P(w_t))$ for $t \lt$ `nodes` into `scratch.values`, and $\phi(w_t)$ into
-    /// `scratch.w`, for $\phi(w)$ and $\phi(dw)$ canonical: canonical values.
-    #[inline(always)]
-    fn values<A: Arith<K>>(
-        &self,
-        arith: &A,
-        w: &Ext<K>,
-        dw: &Ext<K>,
-        scratch: &mut NodeScratch<K>,
-    ) {
-        let n = self.nodes;
-        let NodeScratch {
-            w: wt,
-            v,
-            block: other,
-            diff,
-            values,
-        } = scratch;
-        if n == 0 {
-            return;
-        }
-        let q = self.q;
-        wt[0] = *w;
-        for t in 1..n {
-            wt[t] = add_mod(&wt[t - 1], dw, q);
-        }
-        // v_t = w_t (w_t - s) at t <= 2, then by its first and (constant) second differences.
-        for t in 0..self.v_nodes.min(3) {
-            v[t] = arith.mul(&wt[t], &sub_base_mod(&wt[t], self.center, q));
-        }
-        if self.v_nodes > 3 {
-            let mut d1 = sub_mod(&v[2], &v[1], q);
-            let d2 = sub_mod(&d1, &sub_mod(&v[1], &v[0], q), q);
-            for t in 3..self.v_nodes {
-                d1 = add_mod(&d1, &d2, q);
-                v[t] = add_mod(&v[t - 1], &d1, q);
-            }
-        }
-        if self.blocks.is_empty() {
-            values[..n].fill(self.one);
-            return;
-        }
-        for (index, block) in self.blocks.iter().enumerate() {
-            let out = if index == 0 {
-                &mut values[..n]
-            } else {
-                &mut other[..n]
-            };
-            for t in 0..block.direct {
-                let factors = block
-                    .pairs
-                    .iter()
-                    .map(|a| sub_base_mod(&v[t], *a, q))
-                    .chain(block.single.iter().map(|e| sub_base_mod(&wt[t], *e, q)));
-                out[t] = arith.settle(&lazy_product(arith, factors).unwrap_or(self.one));
-            }
-            if block.direct < n {
-                extend(out, block.degree, diff, q);
-            }
-            if index > 0 {
-                for (p, b) in values[..n].iter_mut().zip(&other[..n]) {
-                    *p = arith.mul_lazy(p, b);
-                }
-            }
-        }
-        if self.blocks.len() > 1 {
-            for p in &mut values[..n] {
-                *p = arith.settle(p);
-            }
-        }
-    }
-}
-
-/// The product of `factors`, lazy ([`Arith::mul_lazy`]), in two chains (the factors of even and
-/// of odd rank) that the processor can run side by side: the field is commutative, so the same
-/// element as one chain. `None` for no factors.
-#[inline(always)]
-fn lazy_product<const K: usize, A: Arith<K>>(
-    arith: &A,
-    mut factors: impl Iterator<Item = Ext<K>>,
-) -> Option<Ext<K>> {
-    let mut even = factors.next()?;
-    let Some(mut odd) = factors.next() else {
-        return Some(even);
-    };
-    while let Some(x) = factors.next() {
-        even = arith.mul_lazy(&even, &x);
-        let Some(x) = factors.next() else { break };
-        odd = arith.mul_lazy(&odd, &x);
-    }
-    Some(arith.mul_lazy(&even, &odd))
-}
-
-/// $x + y$ for residues below $q$, coordinatewise, without a branch: the residues of the nodes and
-/// differences are random, so a branch on the comparison would be mispredicted half the time
-/// (item 208). The same residues as the additions of every working representation.
-#[inline(always)]
-fn add_mod<const K: usize>(x: &Ext<K>, y: &Ext<K>, q: u64) -> Ext<K> {
-    Ext(core::array::from_fn(|m| {
-        let s = x.0[m] + y.0[m];
-        core::hint::select_unpredictable(s >= q, s.wrapping_sub(q), s)
-    }))
-}
-
-/// $x - y$ for residues below $q$, coordinatewise, without a branch ([`add_mod`]).
-#[inline(always)]
-fn sub_mod<const K: usize>(x: &Ext<K>, y: &Ext<K>, q: u64) -> Ext<K> {
-    Ext(core::array::from_fn(|m| {
-        let d = x.0[m].wrapping_sub(y.0[m]);
-        core::hint::select_unpredictable(x.0[m] >= y.0[m], d, d.wrapping_add(q))
-    }))
-}
-
-/// $x - c$ for a residue $c$ and $x$ with residues below $q$, without a branch ([`add_mod`]): only
-/// coordinate 0 changes (Hachi Eq. (7)).
-#[inline(always)]
-fn sub_base_mod<const K: usize>(x: &Ext<K>, c: u64, q: u64) -> Ext<K> {
-    let mut out = *x;
-    let d = x.0[0].wrapping_sub(c);
-    out.0[0] = core::hint::select_unpredictable(x.0[0] >= c, d, d.wrapping_add(q));
-    out
-}
-
-/// Extends the values of a polynomial of degree `degree` at the nodes $0, \dots, d$ in `values`
-/// to the others, by its differences: with $D_k = \Delta^k y_{t - k}$, the next node's are
-/// $D'_d = D_d$ and $D'_k = D_k + D'_{k + 1}$, and $y_{t + 1} = D'_0$. `diff` holds the $D_k$ at
-/// index $d - k$. The values are residues below `q` in any working representation (additive).
-#[inline(always)]
-fn extend<const K: usize>(values: &mut [Ext<K>], degree: usize, diff: &mut [Ext<K>], q: u64) {
-    let d = degree;
-    let diff = &mut diff[..=d];
-    diff.copy_from_slice(&values[..=d]);
-    // After pass k, diff[i] = Delta^k y_i for i <= d - k: so diff[i] = Delta^(d - i) y_i.
-    for k in 1..=d {
-        for i in 0..=d - k {
-            diff[i] = sub_mod(&diff[i + 1], &diff[i], q);
-        }
-    }
-    for y in &mut values[d + 1..] {
-        for i in 1..=d {
-            diff[i] = add_mod(&diff[i], &diff[i - 1], q);
-        }
-        *y = diff[d];
-    }
-}
-
 /// A row's sums over its columns $j$ (item 208): $\sum_j e_j P(w_t)$ at each node and $\sum_j
 /// g_j w_0$ and $\sum_j g_j\,dw$, so that $F_\alpha$'s sum at $t$ is the first plus $t$ times the
 /// second ($w_t$ is affine in $t$), for the column factors $e_j$ and $g_j$ of the weights. The
@@ -560,8 +277,8 @@ struct RowSums<const K: usize> {
 impl<const K: usize> RowSums<K> {
     fn new<A: Arith<K>>(arith: &A, range: &RangeNodes<K>) -> Self {
         Self {
-            range: vec![Ext([0; K]); range.nodes],
-            range_wide: vec![[0; K]; range.nodes],
+            range: vec![Ext([0; K]); range.nodes()],
+            range_wide: vec![[0; K]; range.nodes()],
             linear: [Ext([0; K]); 2],
             linear_wide: [[0; K]; 2],
             pending: 0,
@@ -596,7 +313,7 @@ impl<const K: usize> RowSums<K> {
         for (t, (wide, p)) in self
             .range_wide
             .iter_mut()
-            .zip(&self.scratch.values)
+            .zip(self.scratch.values())
             .enumerate()
         {
             if nodes.evaluates(t) {
@@ -735,7 +452,7 @@ impl<const K: usize> PlaneValues<K> {
         let start = field.scale(r, value[0]);
         let mut values = vec![field.zero(); small.value.len() * width];
         with_node_arith!(field, range, |arith| {
-            let nodes = RangeNodes::new(arith, field, range, width);
+            let nodes = range.nodes(arith, field, width);
             let dw = arith.enter(r);
             values
                 .par_chunks_mut(width)
@@ -745,7 +462,7 @@ impl<const K: usize> PlaneValues<K> {
                     |scratch, (row, x)| {
                         let w = arith.enter(&field.add(&field.from_base(*x), &start));
                         nodes.values(arith, &w, &dw, scratch);
-                        row.copy_from_slice(&scratch.values);
+                        row.copy_from_slice(scratch.values());
                     },
                 );
         });
@@ -785,7 +502,7 @@ fn first_round_values<const K: usize, T: ResidueTable + ?Sized>(
     g: &[Ext<K>],
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let half = w.len() / 2;
         let zeros = || (vec![field.zero(); nodes.count], vec![field.zero(); 3]);
         (0..half)
@@ -856,10 +573,10 @@ fn add_dense_pair<const K: usize, A: Arith<K>>(
     range.values(arith, w, dw, scratch);
     for (t, h) in h0.iter_mut().enumerate() {
         if nodes.evaluates(t) {
-            *h = field.add(h, &arith.mul(&scratch.values[t], &et));
+            *h = field.add(h, &arith.mul(&scratch.values()[t], &et));
         }
         if t < 3 {
-            h_alpha[t] = field.add(&h_alpha[t], &arith.mul(&scratch.w[t], &gt));
+            h_alpha[t] = field.add(&h_alpha[t], &arith.mul(&scratch.w()[t], &gt));
         }
         et = field.add(&et, &de);
         gt = field.add(&gt, &dg);
@@ -939,7 +656,7 @@ fn round_values<const K: usize>(
     g: &[Ext<K>],
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let half = w.len() / 2;
         let zeros = || (vec![field.zero(); nodes.count], vec![field.zero(); 3]);
         (0..half)
@@ -1015,7 +732,7 @@ fn first_round_rows<const K: usize, T: ResidueTable + ?Sized>(
     g: &Tensor<K>,
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let (cols, half_rows) = (eq0.cols.len(), eq0.rows.len() / 2);
         let half = half_rows * cols;
         let zeros = || (vec![field.zero(); nodes.count], vec![field.zero(); 3]);
@@ -1086,7 +803,7 @@ fn round_rows<const K: usize>(
     g: &Tensor<K>,
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let (cols, half_rows) = (eq0.cols.len(), eq0.rows.len() / 2);
         let half = half_rows * cols;
         rows_of_pairs(field, arith, &range, nodes, eq0, g, |j, u| {
@@ -1163,7 +880,7 @@ fn second_round_rows<const K: usize, T: ResidueTable + ?Sized>(
     g: &Tensor<K>,
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let zq = field.zq();
         let (cols, half_rows) = (eq0.cols.len(), eq0.rows.len() / 2);
         // The pairs of the bound witness are (i, i + n/4), and its entry i is formed from the
@@ -1425,7 +1142,7 @@ fn third_round_rows<const K: usize, T: ResidueTable + ?Sized>(
     g: &Tensor<K>,
 ) -> (Vec<Ext<K>>, Vec<Ext<K>>) {
     with_node_arith!(field, range, |arith| {
-        let range = RangeNodes::new(arith, field, range, nodes.count);
+        let range = range.nodes(arith, field, nodes.count);
         let (cols, half_rows) = (eq0.cols.len(), eq0.rows.len() / 2);
         let half = half_rows * cols;
         let quarter = table.len() / 4;
@@ -1878,24 +1595,26 @@ mod tests {
                 plan.values(arith, &w, &dw, &mut scratch);
                 let step = field.sub(&hi, &lo);
                 let mut y = lo;
-                for t in 0..plan.nodes {
+                for t in 0..plan.nodes() {
                     let want = range_poly(field, digits, &y);
-                    assert_eq!(arith.leave(&scratch.values[t]), want, "{case}, t {t}");
-                    assert_eq!(arith.leave(&scratch.w[t]), y, "{case}, t {t}");
+                    assert_eq!(arith.leave(&scratch.values()[t]), want, "{case}, t {t}");
+                    assert_eq!(arith.leave(&scratch.w()[t]), y, "{case}, t {t}");
                     y = field.add(&y, &step);
                 }
             }
         };
         for nodes in [1usize, 2, 3, digits.len() + 1, digits.len() + 2, 40] {
             for count in 1..=factors + 1 {
-                let plan = RangeNodes::with_blocks(arith, field, &range, nodes, count);
+                let (center, pairs, single) = (range.center, &range.pairs, &range.single);
+                let plan =
+                    RangeNodes::with_blocks(arith, field, center, pairs, single, nodes, count);
                 let case = format!(
                     "{what}, |D| {}, {nodes} nodes, {count} blocks",
                     digits.len()
                 );
                 check(&plan, ext, &case);
             }
-            let plan = RangeNodes::new(arith, field, &range, nodes);
+            let plan = range.nodes(arith, field, nodes);
             let case = format!("{what}, |D| {}, {nodes} nodes, chosen", digits.len());
             check(&plan, ext, &case);
         }
@@ -1907,7 +1626,7 @@ mod tests {
             factored: false,
             skip: Some(1),
         };
-        let plan = RangeNodes::new(arith, field, &range, count);
+        let plan = range.nodes(arith, field, count);
         let mut row = RowSums::new(arith, &plan);
         row.clear();
         let (mut range_sums, mut linear) = (vec![field.zero(); count], [field.zero(); 3]);

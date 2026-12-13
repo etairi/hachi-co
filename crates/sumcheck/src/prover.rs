@@ -14,6 +14,7 @@ use crate::tables::{
 use crate::transcript::RoundValues;
 use core::ops::Range;
 use hachi_co_core::{Blinder, Context, SumcheckCoins};
+use hachi_co_math::nodes::{NodeScratch, RangeNodes, add_mod};
 use hachi_co_math::{Ext, Fqk, Zq};
 use hachi_co_mpc::PartyId;
 use rayon::prelude::*;
@@ -382,10 +383,12 @@ struct Accumulators<const K: usize> {
     /// The points added to the `_wide` sums since, and how many they may hold.
     pending: usize,
     capacity: usize,
+    /// The working space of the range products at a pair's nodes ([`RangeNodes::values`]).
+    scratch: NodeScratch<K>,
 }
 
 impl<const K: usize> Accumulators<K> {
-    fn new(field: &Fqk<K>, n0: usize, n1: usize, capacity: usize) -> Self {
+    fn new(field: &Fqk<K>, n0: usize, n1: usize, capacity: usize, range: &RangeNodes<K>) -> Self {
         Self {
             rp: vec![field.zero(); n0],
             w: vec![field.zero(); n0],
@@ -395,6 +398,7 @@ impl<const K: usize> Accumulators<K> {
             m_wide: vec![[0; K]; n1],
             pending: 0,
             capacity,
+            scratch: range.scratch(),
         }
     }
 
@@ -1088,10 +1092,11 @@ impl<const K: usize> PartyProver<K> {
         let f = &self.field;
         let zero = f.zero(); // phi(0) = 0 in every representation
         let one = arith.enter(&f.one());
-        let factors = RangePairs::new(arith, f, self.range.squares());
         let h = len / 2;
         // F_0 without the eq factor of the round's variable, of one degree less: one node fewer.
         let (n0, n1) = (self.direct0 - 1, self.direct1);
+        // prod_c (u - c^2) at the n0 nodes of a pair, u = W^2 (`RangeNodes` with v = W (W - 0)).
+        let factors = RangeNodes::new(arith, f, 0, self.range.squares(), &[], n0);
         let (f0, f1) = if r <= self.ell_u {
             // U round: the lower half is rows u < h / 2d of 2d points; e_p, ind and eq_U are
             // row values, eq_L does not change.
@@ -1100,7 +1105,7 @@ impl<const K: usize> PartyProver<K> {
             let capacity = arith.wide_capacity();
             let start = || {
                 (
-                    Accumulators::new(f, n0, n1, capacity),
+                    Accumulators::new(f, n0, n1, capacity, &factors),
                     vec![zero; n0],
                     vec![zero; n1],
                 )
@@ -1207,7 +1212,7 @@ impl<const K: usize> PartyProver<K> {
             // Round 2 reads the base-field table only when it is a U round (`second_from_table`).
             debug_assert!(round2.is_none());
             let capacity = arith.wide_capacity();
-            let start = || Accumulators::new(f, n0, n1, capacity);
+            let start = || Accumulators::new(f, n0, n1, capacity, &factors);
             let range = !f.is_zero(&run.e[0]);
             let mut acc = (0..h)
                 .into_par_iter()
@@ -1260,10 +1265,10 @@ impl<const K: usize> PartyProver<K> {
     /// $\widetilde{eq}\_L$ is given in the working representation (`e`), the same at every node;
     /// with `range` false the range product is left out.
     ///
-    /// The range product takes $u = W^2$ along the nodes by its increments,
-    /// $(W + \Delta W)^2 = u + 2 W \Delta W + \Delta W^2$, and $\widetilde{eq}\_L W$ by the increment
+    /// The range products $\prod\_c (W^2 - c^2)$ at the nodes come from `factors` by blocks and
+    /// differences ([`RangeNodes`], item 215), and $\widetilde{eq}\_L W$ by the increment
     /// $\widetilde{eq}\_L \Delta W$, so that the term $\widetilde{eq}\_L W \prod\_c (W^2 - c^2)$ of a
-    /// node is one product of the factors ([`RangePairs::product`]) by it. With `sums` (a round
+    /// node is one unreduced product of the two. With `sums` (a round
     /// over $U$) the terms $\widetilde{eq}\_L W$ go into the row's sums of $\widetilde{eq}\_L W$ at
     /// node 1 and of $\widetilde{eq}\_L \Delta W$, which the caller spreads over the nodes; otherwise
     /// into the accumulators node by node. Exact: the same sums as node by node.
@@ -1272,7 +1277,7 @@ impl<const K: usize> PartyProver<K> {
     fn accumulate_pair<A: Arith<K>, W: Fn(usize) -> Ext<K>>(
         &self,
         arith: &A,
-        factors: &RangePairs<K>,
+        factors: &RangeNodes<K>,
         range: bool,
         acc: &mut Accumulators<K>,
         sums: Option<&mut [Ext<K>; 2]>,
@@ -1292,17 +1297,11 @@ impl<const K: usize> PartyProver<K> {
         let (ew, edw) = (arith.mul(e, &w), arith.mul(e, &dw));
         let (n0, n1) = (acc.rp.len(), acc.m.len());
         if range {
-            let dw2 = arith.mul(&dw, &dw);
-            let wdw = arith.mul(&w, &dw);
-            let mut u = arith.mul(&w, &w);
-            let mut du = arith.add(&arith.add(&wdw, &wdw), &dw2);
-            let ddu = arith.add(&dw2, &dw2);
-            let mut ewt = ew;
-            for wide in acc.rp_wide.iter_mut().take(n0) {
-                arith.mul_wide(wide, &factors.product(arith, &u), &ewt);
-                u = arith.add(&u, &du);
-                du = arith.add(&du, &ddu);
-                ewt = arith.add(&ewt, &edw);
+            factors.values(arith, &w, &dw, &mut acc.scratch);
+            let (q, mut ewt) = (f.modulus(), ew);
+            for (wide, product) in acc.rp_wide.iter_mut().take(n0).zip(acc.scratch.values()) {
+                arith.mul_wide(wide, product, &ewt);
+                ewt = add_mod(&ewt, &edw, q);
             }
         }
         match sums {

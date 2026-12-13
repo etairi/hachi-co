@@ -12,6 +12,8 @@
 //! - [`fqk`]: $\mathbb F_{q^k} \cong \mathcal R_q^H$ in Hachi's basis (Eq. (7)).
 //! - [`montgomery`]: $\mathbb F_{q^k}$ in a working representation, canonical or Montgomery's,
 //!   for the provers' inner loops.
+//! - [`nodes`]: a range polynomial at the nodes of a sumcheck round's pair, by blocks of its
+//!   factors and their differences.
 //! - [`subfield`]: $\mathcal R_q^H$, $\mathrm{Tr}\_H$, $\psi$, $\psi^{-1}$ and $E$ (Hachi,
 //!   Lemma 5 and Theorem 2; draft `field-to-ring-rok.tex`).
 //!
@@ -34,6 +36,7 @@ pub mod error;
 pub mod fma;
 pub mod fqk;
 pub mod montgomery;
+pub mod nodes;
 pub mod ntt;
 pub mod ring;
 pub mod rns;
